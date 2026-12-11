@@ -2,8 +2,8 @@
 slug: tei0009-field-update-demo
 title: TEI0009 field-update demo
 tier: E4
-phase: verify
-progress: 41/42
+phase: complete
+progress: 42/42
 iteration: 3
 context_sufficient: true
 interview_invoked: false
@@ -216,7 +216,7 @@ and F10 power cuts without any JTAG SOF load.
       holds only documentation files and the `mk` submodule pointer.
 - [x] ISC-40: The `mk` framework is at its current upstream commit and every
       make target of every design produces the same recipe as before the bump.
-- [ ] ISC-41: Anti: the public mirror carries no personal information: every
+- [x] ISC-41: Anti: the public mirror carries no personal information: every
       author, committer and file reachable from any public branch uses the
       public identity only.
 - [x] ISC-42: The public GitHub repository is a push mirror of the private
@@ -316,6 +316,10 @@ and F10 power cuts without any JTAG SOF load.
   asks by hash, and its public activity list names those hashes. Only
   deleting and recreating the GitHub repository, or a clean-up by GitHub,
   removes them.
+  The owner then chose the first: the GitHub repository was deleted, created
+  again empty and public under the same name, and filled by the mirror. The
+  replaced commits are no longer served and the activity list starts at the
+  new repository; ISC-41 is closed.
 
 - **F5 now passes both destructive cuts with autonomous recovery
   (2026-08-21).** The erase cut ended with 46 begin markers and 45 completes,
@@ -1533,3 +1537,4 @@ and F10 power cuts without any JTAG SOF load.
 | ISC-24 | Closed on hardware 2026-08-20, in two halves, each with the absence measured rather than assumed. *No server:* `tftpd` stopped and confirmed gone two independent ways — nothing listening on port 69, and a `curl` fetch failing — then the board reconfigured into the factory page, booted from flash and answered `STATUS` normally. An `UPDATE` against the absent server did not hang the board; `STATUS` kept answering during and after. *No cable:* the Ethernet lead was physically removed and the board carried straight on — PHY `status` moved `786d` to `7849`, and the heartbeat advanced 48 to 64 across the transition. With the cable still out, a complete cold bring-up was performed over JTAG: FPGA reconfigured from scratch, processor reset, and the whole start ran with no network in existence — PHY identified, auto-negotiation restarted, lwIP bound `192.168.1.50/24` and the UDP echo port with no link, boot state read as `valid, slot golden, attempts 00, installed 00020004`, arbiter decided, loop cycling across three passes at sixteen heartbeat toggles each. Nothing blocked on the network at any point. The control that makes this a measurement: while the cable was out the host could not reach the board at all, so the condition was real. On replug the board recovered by itself with no reboot — link up, the control channel bound, `STATUS` answering. All observations were taken against firmware loaded over JTAG rather than the image in flash, which is two generations older. |
 
 | ISC-42 | Closed 2026-12-11. The origin lists one push mirror to the GitHub repository, on every push and every 8 h, last sync without error; `git ls-remote` gives the same commit for `main` on both sides, and GitHub has no other branch. A fresh clone of the origin holds one commit with the public identity as author and committer. |
+| ISC-41 | Closed 2026-12-11 on the recreated GitHub repository, read without logging in. Its only branch is `main`, equal to the origin; every commit there has the public identity as author and committer; the tracked files and the README give zero hits for name, personal address, home path and licence number, and the same scan detects a planted hit. Three commits of the replaced history are refused by hash (the live head is served, so the probe works), and the public activity list holds one entry, the creation of `main`. |
