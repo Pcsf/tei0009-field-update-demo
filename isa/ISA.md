@@ -3,7 +3,7 @@ slug: tei0009-field-update-demo
 title: TEI0009 field-update demo
 tier: E4
 phase: verify
-progress: 40/42
+progress: 41/42
 iteration: 3
 context_sufficient: true
 interview_invoked: false
@@ -219,7 +219,7 @@ and F10 power cuts without any JTAG SOF load.
 - [ ] ISC-41: Anti: the public mirror carries no personal information: every
       author, committer and file reachable from any public branch uses the
       public identity only.
-- [ ] ISC-42: The public GitHub repository is a push mirror of the private
+- [x] ISC-42: The public GitHub repository is a push mirror of the private
       origin and its default branch equals the origin's.
 
 ## Test Strategy
@@ -308,6 +308,14 @@ and F10 power cuts without any JTAG SOF load.
   history, which does not carry the public identity, and no push mirror is
   registered. Rewriting published history and registering the mirror both
   wait for the owner.
+  Later the same day, on the owner's go: the history was replaced by one
+  commit under the public identity (the two component `AUTHOR` properties
+  changed to it, nothing else), the side branch was removed, and the push
+  mirror was registered; ISC-42 is closed. ISC-41 stays open: every public
+  branch is clean, but GitHub still serves the replaced commits to anyone who
+  asks by hash, and its public activity list names those hashes. Only
+  deleting and recreating the GitHub repository, or a clean-up by GitHub,
+  removes them.
 
 - **F5 now passes both destructive cuts with autonomous recovery
   (2026-08-21).** The erase cut ended with 46 begin markers and 45 completes,
@@ -1524,3 +1532,4 @@ and F10 power cuts without any JTAG SOF load.
 | ISC-22 | Closed 2026-08-20 by a scan split in two, because the undifferentiated grep is not the claim. *This project's identifiers in `mk/` — zero:* `tei0009`, `flashprobe`, `Trenz`, `Arrow`, `ARA40529`, `liteeth`, `KSZ8081`, `IS25`, `probe_rsu`, `updater_sys`, `maccore` all absent. *Device-family names in the framework logic* — `mk/make/`, `mk/Makefile`, `mk/scripts/` — five occurrences, each inspected: a Vivado part number in a parameter-format comment, a Quartus error message telling the user to name their own configuration device, and three comments in `vivado.mk` about FSBL naming. The sharpest of those is `zynq_fsbl`, which this framework hardcoded once before and had to be fixed; it now appears *only* in comments — a grep for it outside comment lines returns nothing — and those comments exist to say "DISCOVERED, not named: naming any of them here would bake a device family into a framework meant to outlive one". The remaining 41 hits are in `mk/example/` (an example project is concrete by definition), `mk/README.md` and `mk/TODO.md` (provenance), and commented examples in the `mk/project.mk` template, which is exactly what the template rule prescribes. A planted `EPCQ16 tei0009` line in `mk/make/common.mk` was caught by the scan and reverted, so the clean result is not a broken grep. |
 | ISC-24 | Closed on hardware 2026-08-20, in two halves, each with the absence measured rather than assumed. *No server:* `tftpd` stopped and confirmed gone two independent ways — nothing listening on port 69, and a `curl` fetch failing — then the board reconfigured into the factory page, booted from flash and answered `STATUS` normally. An `UPDATE` against the absent server did not hang the board; `STATUS` kept answering during and after. *No cable:* the Ethernet lead was physically removed and the board carried straight on — PHY `status` moved `786d` to `7849`, and the heartbeat advanced 48 to 64 across the transition. With the cable still out, a complete cold bring-up was performed over JTAG: FPGA reconfigured from scratch, processor reset, and the whole start ran with no network in existence — PHY identified, auto-negotiation restarted, lwIP bound `192.168.1.50/24` and the UDP echo port with no link, boot state read as `valid, slot golden, attempts 00, installed 00020004`, arbiter decided, loop cycling across three passes at sixteen heartbeat toggles each. Nothing blocked on the network at any point. The control that makes this a measurement: while the cable was out the host could not reach the board at all, so the condition was real. On replug the board recovered by itself with no reboot — link up, the control channel bound, `STATUS` answering. All observations were taken against firmware loaded over JTAG rather than the image in flash, which is two generations older. |
 
+| ISC-42 | Closed 2026-12-11. The origin lists one push mirror to the GitHub repository, on every push and every 8 h, last sync without error; `git ls-remote` gives the same commit for `main` on both sides, and GitHub has no other branch. A fresh clone of the origin holds one commit with the public identity as author and committer. |
