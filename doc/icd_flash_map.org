@@ -1,0 +1,702 @@
+#+TITLE: Flash map — two devices, one bootable
+#+OPTIONS: toc:2 num:nil
+
+* Flash Map — ICD (Interface Control Document)
+
+*Target:* Trenz TEI0009-02, Intel Cyclone 10 LP 10CL055YU484C8G
+*Status:* implemented and exercised on hardware. The facts still open are listed
+under [[*Unconfirmed -- and the probe for each][Unconfirmed]] at the end, each with the probe that will settle it.
+
+** Why this is not the Arty map
+
+The Arty Z7 keeps golden, update and boot state in one 16 MB QSPI that the
+processor boots from, so the whole map is offsets within a single device and the
+only interesting question is who may write which range.
+
+This board cannot be arranged that way. There are two flash devices and the
+configuration logic can reach exactly one of them.
+
+| Device | Part | Size | Reached how | Bootable |
+|--------+------+------+-------------+----------|
+| U5 | EPCQ16ASI8N | 16 Mbit / 2 MiB | dedicated active-serial pins =AS_nCS=, =AS_DCLK=, =AS_ASDO=, =AS_DATA0= | *yes — and only this* |
+| U? | IS25LP128F | 128 Mbit / 16 MiB | bank 7 user I/O — =F_CS= F15, =F_CLK= F16, =F_IO0..3= G16/D15/E16/E15 | no |
+
+MSEL[3:0] is strapped =0010=, annotated on the schematic as "AS, Standard POR".
+The 16 MiB device is an ordinary user peripheral; the configuration logic cannot
+boot from it at any setting.
+
+*This is better than the Arty arrangement, not merely different.* The staged
+download lands on a device that plays no part in configuration, so a corrupt or
+half-written staging area cannot stop the board coming up.
+
+** The map
+
+*** EPCQ16 — the bootable device, 2 MiB
+
+The device is split into three regions. The split is a convention of this
+design: the device itself has no partition table, and the only thing the FPGA
+knows by itself is that it starts reading at address zero.
+
+#+begin_example
+  EPCQ16 configuration device, 2 MiB = 32 erase units of 64 KiB
+
+  address
+  0x000000 +--------------------------------------+ <- the FPGA always starts
+           |  FACTORY PAGE  (golden / recovery)   |    configuring here
+           |  compressed image, 758,735 bytes     |
+           |  in the last recorded build          |    read-only in the field:
+  0x0B93CF |- - - - - - - - - - - - - - - - - - - |    the ASMI wrapper refuses
+           |  unused (erased, 0xFF)               |    every write and erase
+           |                                      |    below 0x100000
+  0x100000 +--------------------------------------+ <- boot address written to
+           |  APPLICATION PAGE  (the update)      |    the remote update block
+           |  compressed image, 758,659 bytes     |
+           |  in the last recorded build          |    erased and programmed by
+  0x1B9383 |- - - - - - - - - - - - - - - - - - - |    the update pipeline only
+           |  unused (erased, 0xFF)               |
+           |  slot capacity: 0xF0000 = 983,040 B  |
+  0x1F0000 +--------------------------------------+
+           |  BOOT-STATE SECTOR, one erase unit   |    written by the arbiter,
+           |  16-byte record at 0x1F0000,         |    the control verbs and
+           |  rest of the unit unused             |    the pipeline's
+  0x1FFFFF +--------------------------------------+    invalidate and commit
+#+end_example
+
+| Region | Range | Holds | Written by | Rules |
+|--------+-------+-------+------------+-------|
+| Factory page | =0x000000..0x0FFFFF= | the golden configuration image | *nobody, in the field* | written once over JTAG at factory programming; the wrapper refuses every field write below =0x100000= |
+| Application page | =0x100000..0x1EFFFF= | the update configuration image | the updater, through the ASMI wrapper | the only region of this device the pipeline erases or programs; fifteen erase units |
+| Boot state | =0x1F0000..0x1FFFFF= | the boot-state record, magic + CRC | arbiter, control channel and updater | one erase unit of 64 KiB; every write costs a full erase of it |
+
+The image sizes in the figure are from the address map of the last recorded
+build (2026-08-21); they change with the design, the three boundaries do not.
+
+Two different mechanisms hold the boundaries, and they are not the same range:
+
+- *Hardware:* the ASMI wrapper is generated with =WRITE_FLOOR = 0x100000= and
+  =WRITE_CEIL = 0x200000= (=updater/system/build_system.tcl=). It refuses a
+  write or erase outside that window. The window covers the application page
+  /and/ the boot-state sector, because the record is written through the same
+  wrapper.
+- *Software:* the pipeline accepts an image only up to =0xF0000= bytes
+  (=APPLICATION_CEIL = 0x1F0000= in =update_pipeline.c=), which is what keeps an
+  image from growing into the boot-state sector.
+
+Both configuration images live here because there is nowhere else they can live.
+Both must therefore be *compressed*: uncompressed, one image is 1,861,195 bytes
+— 88% of the device — and two will never fit.
+
+*Compression is not an optimisation here; it is what makes the layout exist.*
+
+*** IS25LP128F — the staging device, 16 MiB
+
+| Region | Holds | Written by | Rules |
+|--------+-------+------------+-------|
+| Staging buffer | the downloaded image, before it is verified | the updater | freely erasable; nothing about booting depends on it |
+
+The download is written here and hashed here. Only after the hash matches does
+anything touch the EPCQ16. This is the same ordering property the Arty pipeline
+has, with the added guarantee that the device being filled is not the device
+being booted from.
+
+**** How the processor reaches it — measured 2026-08-19
+
+An Avalon-MM SPI controller at =0x00091300= drives the device in standard
+single-bit mode 0 at 6.25 MHz. =F_IO2= and =F_IO3= are held high so the part
+never leaves single-bit mode; the quad pins exist on the board but the design
+does not use them.
+
+| Fact | Value | How it was established |
+|------+-------+------------------------|
+| JEDEC identification | =9d:60:18= | =0x9F= read on hardware; the driver refuses any other answer |
+| Sector erase | 4 KiB, =0x20= | erase-boundary check: the byte below the boundary survives, the byte above it clears |
+| Block erase | 64 KiB, =0xD8= | used for the whole-blocks part of a staging erase |
+| Page program | 256 bytes, =0x02= | write-enable latch is read back before every program and erase |
+
+Staging holds the transferred bytes *unchanged*. The bit reversal that the EPCQ
+needs belongs to the ASMI boundary alone, and applying it here would corrupt the
+digest comparison that the staging read-back exists to perform.
+
+The staging pins carry no synchronous contract against the 25 MHz system clock —
+the controller generates =F_CLK= and samples =F_IO1= on its own edges — so they
+are declared false paths in =timing.sdc= and validated at the pins on hardware
+instead. This is a deliberate exclusion, not an unconstrained path.
+
+**** The ordering, as observed on hardware 2026-08-19
+
+The pipeline emits one line per durable step, and the order below is the safety
+property rather than a description of the code:
+
+#+begin_example
+pipeline [reconcile]: hashing installed EPCQ slot      (only when the version is
+                                                        equal or the record
+                                                        points at golden)
+pipeline [verify-network]: GET and hash before any flash write
+pipeline [stage]: IS25LP128F 9d:60:18, erase 641456 bytes
+pipeline [verify-stage]: read back and hash external flash
+pipeline [invalidate]: point durable boot state at golden
+pipeline [install]: erase and program EPCQ application slot
+pipeline [verify-EPCQ]: read back logical bytes and hash
+pipeline [commit]: slot application, attempts 0, manifest version
+#+end_example
+
+Before the first line the pipeline applies the version policy (a downgrade ends
+the run with =pipeline [policy]: downgrade refused; flash untouched=). The
+=reconcile= step can end the run early in two ways: the installed slot already
+matches the manifest and the record agrees (=skipped=), or the slot matches and
+only the record is stale, in which case the record alone is committed with no
+download. See [[file:icd_manifest.org][=icd_manifest.org=]].
+
+Two guarantees hold across the install. The boot-state record is aimed at golden
+*before* the first application erase, so every failure from that point on leaves
+a bootable board. And a counter tripwire compares the ASMI erase and program
+attempt counters across the staging phase: if either moved before the staging
+read-back verified, the run prints =pipeline: ORDER VIOLATION - EPCQ touched
+before staging verified= and ends with the result =pipeline ordering tripwire
+fired= rather than continuing.
+
+** Image sizes — measured 2026-08-18
+
+| Design | Logic elements | Uncompressed | Compressed |
+|--------+----------------+--------------+------------|
+| =bringup/= | small | 1,861,195 | 542,750 |
+| =probe-rsu/= | 6,634 | 1,861,195 | 581,764 |
+
+*The uncompressed figure carries no information about the design.* It is a
+fixed-length bitstream determined by the 10CL055, and it is byte-identical
+across two designs of very different size. An earlier reading of it as a
+design-dependent number — and therefore as a margin that would erode — was
+wrong.
+
+Only the compressed size tracks content, at roughly 8.5 bytes per additional
+logic element between those two points. Two images of the =probe-rsu= design
+occupy 1,163,528 bytes, 55% of the device.
+
+*This is a slope through two points and is not to be trusted as a projection.*
+It is re-measured against the real design, and that measurement is what the
+layout is finally settled on.
+
+** Who may write what, and how it is enforced
+
+The golden image is unwritable in code, at every call site, with no force
+argument — the same construction as the Arty demo, where this refusal is the
+whole anti-brick argument.
+
+The enforcement point is different here, and it is a piece of work rather than a
+range check. Writing the EPCQ16 at all requires =altera_asmi_parallel=, which is
+the only path from fabric to the active-serial device on this family. That IP exposes
+*one conduit per signal* — =read=, =rden=, =addr=, =write=, =datain=,
+=sector_erase=, =wren=, =busy=, =dataout= and the rest, added programmatically
+in =altera_asmi_parallel_ui_settings.tcl= — and no bus interface of any kind, so
+it cannot attach to an interconnect. An Avalon-MM wrapper therefore stands
+between the processor and the configuration device. The range guard lives in that
+wrapper, which makes it the single chokepoint every field write passes through.
+
+The Remote Update IP does not help here and must not be confused with it: it
+selects which page the device configures from, it does not write flash.
+
+** The boot address is written and read in different units
+
+The register holds bits =[23:2]= of a 24-bit byte address. *Write the byte
+address with its low two bits clear.* The previous-boot-address read sources
+report it *shifted up by two*, so a correct write of =0x100000= reads back as
+=0x400000=.
+
+The readback was measured before the rule was known and taken to mean the
+register counts words, which is backwards; correcting it that way aimed the
+device at =0x040000=. A readback is not necessarily in the same units as the
+write, and nothing about the register says which way the difference runs.
+
+** Handing over: the sequence, and the watchdog
+
+Parameter writes and then the trigger, in this order (=arbiter_reconfigure()= in
+=arbiter.c=). The two directions differ in what they do with the watchdog:
+
+| Param | Register | To the application page | To the factory page |
+|-------+----------+-------------------------+---------------------|
+| =010= | watchdog timeout | =0x800= | not written |
+| =011= | watchdog enable | *1 -- armed* | 0 -- disabled |
+| =001= | early CONF_DONE | 1 | 1 |
+| =100= | boot address | =0x100000= | =0x000020= (see the note below) |
+| -- | control | write to =0x74= to reconfigure | write to =0x74= to reconfigure |
+
+*An application handover is a watchdog-bounded trial.* The recovery image arms
+the user watchdog before it hands over. The application image resets the timer
+when its arbiter runs at start and finds the image is running from the
+application page, and keeps resetting it from its main loop (a write to
+register =0x70=). An application image that hangs stops resetting it, the
+device reverts to the factory page, and the attempt counter in the record has
+already been incremented -- that is how a hung image costs one attempt instead
+of a dead board.
+
+The time the count =0x800= stands for is not derived anywhere in this
+repository. The start-of-day reset is placed just before the boot-state sector
+erase, so that erase begins with a full interval.
+
+A handover /to/ the factory page disables the watchdog: the recovery image does
+not service it.
+
+*Note on the factory boot address.* The code writes =0x000020= as the boot
+address when it returns to the factory page, while the factory page of the
+deployed image starts at =0x000000= (the =0x20= value matches the SOF-based JIC
+layout described further down, which is not the one deployed). On hardware the
+return works: =GOLDEN= reaches the recovery image from both roles. Whether the
+device loads the factory page directly, or first fails at =0x20= and then falls
+back to address zero, has not been measured. The probe is the trigger-condition
+register (index 6) read after a =GOLDEN=.
+
+The controller's CSR indices map one-to-one onto those param values, so
+register 3 is the watchdog enable and register 1 is early CONF_DONE.
+
+** Why a configuration attempt failed
+
+Register 6 is the reconfiguration trigger conditions, and its bits say what
+ended the last attempt:
+
+| Bit | Value | Meaning |
+|-----+-------+---------|
+| 2 | =0x04= | nSTATUS asserted as an error during configuration |
+| 3 | =0x08= | CRC error during application configuration |
+| 4 | =0x10= | user watchdog timeout |
+
+Read at source 1 it describes the most recent event and at source 2 the one
+before, so a failed handover is diagnosed rather than guessed at.
+
+** What the device actually requires
+
+Three facts, from Intel's Cyclone IV / Cyclone 10 LP documentation and a
+practitioner's account of the same family:
+
+- *The FPGA always configures from flash address zero.* The factory image
+  belongs at =0x000000= and nowhere else; there is no pointer for it to follow.
+- *The boot address is a byte address*, written to the controller by the
+  running image before it triggers a reconfiguration.
+- *The device falls back to the factory image* when the application image's
+  magic words are missing or its CRC fails — precisely what an image in the
+  wrong format produces, and the behaviour the anti-brick argument rests on.
+
+/MSEL is not implicated./ Active Serial is the only configuration scheme this
+family supports for remote system upgrade, and this board is strapped for it.
+No rework is needed.
+
+** Where the application image may start
+
+The Remote Update controller takes a *24-bit byte address* for the boot
+location: =config_device_addr_width= in
+=altera_remote_update_core_hw.tcl= is an integer defaulting to 24, which spans
+16 MiB and therefore the whole of a 2 MiB EPCQ16 several times over. The
+processor writes that address and triggers a reconfiguration; the device reads
+its next image from there.
+
+*So placement is not constrained by the arbiter.* The application image can
+begin anywhere the layout finds convenient, and the real constraint on its start
+address is the device's erase granularity — a slot must begin on an erase
+boundary or updating it would disturb its neighbour.
+
+/Not yet confirmed:/ whether the configuration logic additionally requires the
+start address to be aligned to a page or sector. The address width is measured;
+the alignment rule is not.
+
+** Geometry — measured 2026-08-18
+
+| Fact | Value | How it was established |
+|------+-------+------------------------|
+| Erase unit | *64 KiB* | markers written at +0x0000 through +0x18000, one sector erased, and the boundary read back: everything up to +0xC000 cleared, +0x10000 and +0x18000 survived |
+| Page (write buffer) | 256 bytes | =PAGE_SIZE= on the ASMI instance; an 8-byte and a 1-byte page write both land whole |
+| Identification | JEDEC =read_rdid= only, returning =0x15= | =gui_read_sid= is unavailable for this device: the IP's supported list for the silicon-ID command is EPCS1/4/16/64, all EPCS, no EPCQ |
+
+The erase unit is what the layout is built on. The application page
+=0x100000..0x1F0000= is fifteen whole erase units and both ends fall on a unit
+boundary, so it can be updated without disturbing its neighbours. The boot-state
+sector is the sixteenth unit of the wrapper's writable window.
+
+/The Quartus programmer reports =silicon ID is 0x14= for the same device. That
+is not a contradiction and not the same register: the programmer reads the
+Altera silicon ID from its own device tables, and the design reads the JEDEC
+identification, which is the only one the IP exposes here./
+
+** Talking to the ASMI engine
+
+The wrapper is the only path from software to this device, and the engine's
+contract is not what its port names suggest. All three facts below were read
+out of the generated netlist and then confirmed on hardware.
+
+| Signal | What it actually is |
+|--------+---------------------|
+| =wren= | A *level*, not a pulse. The page buffer loads only while it is high, and =write= and =sector_erase= are sampled only on a cycle where it is high. Pulsed for one cycle, it enables nothing: every write is accepted and silently does nothing. |
+| =read= | Sampled only on a cycle where =rden= is high, so the two must rise together. |
+| =data_valid= | A *level* held for the whole read operation, not a pulse per byte. |
+| =rden= | Not a stall. Dropping it while a byte is valid *ends* the read rather than pausing it. |
+
+The consequence is that the engine's continuous read cannot be flow-controlled
+by software: it delivers bytes faster than a polling loop can collect them and
+offers no way to pause. The wrapper therefore performs *one byte per read
+operation* and advances its own address register, so a caller reads a run of
+bytes at one command each. A future consumer fast enough to keep up — a FIFO or
+a DMA in fabric — could use the continuous read; software cannot.
+
+** The boot-state record
+
+One record, at =0x1F0000=, occupying the last erase unit of the device. Every
+write costs a full erase of that unit, so there is no in-place update.
+
+*** Layout
+
+Sixteen bytes, little-endian, serialised byte by byte rather than cast from a
+struct: this is an interface, and a compiler's opinion about padding is not
+part of it.
+
+| Offset | Size | Field | Notes |
+|--------+------+-------+-------|
+| 0 | 4 | magic | =0x424F4F54= — "BOOT" |
+| 4 | 1 | format | 3 |
+| 5 | 1 | slot | 0 golden, 1 application |
+| 6 | 1 | attempts | handovers begun to that slot without a success |
+| 7 | 1 | reason | why golden is running: 0 none, 1 attempts exhausted, 2 an operator sent =GOLDEN= |
+| 8 | 4 | installed version | format-1 manifest claim from the last committed image |
+| 12 | 4 | CRC-32 | over bytes 0..11 |
+
+The three four-byte fields are stored low byte first: the software writes the
+magic as the bytes =54 4F 4F 42=.
+
+Format 1 had a reserved byte where the reason now sits. Format 2 added the
+reason but had no installed version; both older layouts end with their CRC at
+offset 8. They are validated against that layout, reported as previous format
+and degraded rather than reinterpreted.
+
+The installed version is a policy input, not proof about the running image. It
+comes from the manifest because the replacement image cannot report for itself
+until after it boots. An equal version is only a candidate for skipping an
+installation; the pipeline must also prove that the slot bytes match, so a
+stale record cannot bless a disagreeing slot.
+
+*** What a start does with it
+
+A record that cannot be used degrades to factory-fresh — golden, zero attempts
+— and is rewritten. The reasons are reported separately because they mean
+different things, and telling them apart is what makes a field failure
+diagnosable from a console line:
+
+| Condition | Reported as |
+|-----------+-------------|
+| The sixteen bytes are all =0xFF= | =no record has ever been written= |
+| Magic wrong, or the layout's CRC does not match | =record is damaged= |
+| Old-layout CRC good, format below 3 | =record is in a previous format= |
+| Current-layout CRC good, format above 3 | =record was written by a newer format= |
+| The read itself did not complete | =record could not be read= |
+
+*The erased case is not damage.* A blank sector means a device that has never
+had a record written to it, which is the factory-fresh case and is normal on a
+new board; reporting it as corruption would send someone looking for a fault
+that is not there.
+
+*The format selects a known CRC position, but does not bypass validation.*
+Formats below 3 are checked against the old 12-byte layout and formats 3 or
+above against the current 16-byte layout. A corrupted format byte therefore
+still has to satisfy the other layout's CRC before it can be reported as a
+migration rather than damage.
+
+** The boot arbiter
+
+*** The role question is asked once, and asked positively
+
+The arbiter decides what it is by asking *am I the application image*, never by
+asking whether it is not golden. The two are the same only while there are
+exactly two images, and the demo this is ported from shipped that defect in two
+files at once — fixing one moved it rather than removed it.
+
+There is one site: =MODE_APPLICATION_BIT= appears once, inside
+=arbiter_is_application_image()=, and every other place asks that function.
+Tests about the *record* — which image it asks for — are a different question
+and are also written positively.
+
+The application-mode bit and its read source are confirmed on hardware. A
+JTAG-configured recovery image reports register 0 as =000000= at all four
+sources. An image configured from the application page reports =000001= at
+sources 0, 1 and 2, and =000000= at source 3. Source 0 is the current mode;
+source 3 is the write-back source for writable parameters and is not valid for
+this read-only register.
+
+The first application boot exposed this distinction. Reading source 3 made the
+application call itself golden and trigger another handover. Reading source 0
+makes it report application mode and remain running.
+
+*** Attempts are counted before the handover, not after
+
+Golden increments =attempts= and writes the record *before* handing over.
+Nothing after that point is guaranteed to run again, so counting afterwards
+counts nothing: an image that hangs would be retried forever. The application
+image clears the counter when it comes up, which is the only evidence that a
+handover worked.
+
+At =BOOT_ATTEMPTS_MAX= — 3 — golden stops trying, sets the slot back to itself
+and records *why*.
+
+*** The reason lives in the record because a message does not survive a reset
+
+The reset that carries out a fallback destroys anything printed before it. The
+board still has to be able to say why it is running golden, so the reason is a
+field in the record and is reported by whichever image comes up next.
+
+Observed across six consecutive starts: attempts climbing =1 of 3=, =2 of 3=,
+=3 of 3=, then =the application image used up its attempts; falling back to
+golden=, and on the following start =golden is running because the application
+image did not come back= — read back out of flash, not remembered.
+
+*** The device is built in remote update mode
+
+=STRATIXIII_UPDATE_MODE= is set to =Remote= in the project's constraints.
+Quartus keeps the Stratix III name across every family that has the feature,
+and the default is =Standard=. Turning it on changes two bytes of the image's
+option-bit header.
+
+/It did not change the handover's outcome./ The controller reports coming
+through the right address in both modes. The setting is kept because the design
+is a remote update design and the option bits should say so, not because it
+fixed anything.
+
+*** What a two-image configuration file contains
+
+The =.cof= conversion setup is committed at
+=updater/images/two_image.cof=, produced once through the GUI because
+=quartus_cpf= cannot write one. Everything below was read out of it and out of
+what it generated.
+
+*The pages are marked, not merely placed.* Each page carries a flag, and the
+two values differ:
+
+| Page | Start | Flag | Holds |
+|------+-------+------+-------|
+| Page_0 | =0x000000= | =page_flags 1= | the factory image |
+| Page_1 | =0x100000= | =page_flags 2= | the application image |
+
+That marking is what a hand-built image cannot reproduce by choosing an
+address, and it shows up in the images themselves. The option-bit header at
+offset 32 differs across all three of the things that have been written to this
+device:
+
+| Image | Bytes 40..45 |
+|-------+--------------|
+| Single image, standard mode | =fb f3 f1 fb f3 f0= |
+| Single image, remote mode | =fb f2 f1 fb f3 f1= |
+| Two-image, factory page | =fb fa f1 fb f3 f1= |
+| Two-image, application page | =fb fb f1 fb f2 f0= |
+
+The application page comes from the two-image =.rpd=, but its bytes are in
+serial-wire bit order. The ASMI byte interface presents the opposite order
+within each byte. Copying an =.rpd= range directly through ASMI therefore reads
+back consistently through the same interface while placing the wrong bits on
+the configuration path.
+
+This was measured with two full-flash Examine captures. Before the JTAG write,
+the loader-written slot equalled =bit_reverse_each_byte(application_page.bin)=.
+After Quartus wrote the two-image =.jic=, the same slot equalled
+=application_page.bin= exactly. The first differing byte was the option header
+at slot offset =0x20=; the relation held over all 640,742 bytes of that image.
+
+The loader now reverses every image byte before the ASMI write and reverses the
+ASMI readback before calculating the image CRC. Boot-state data is not
+transformed. The conversion belongs at the configuration-image boundary, not
+inside the generic flash accessor.
+
+With the corrected build, the application page is 641,456 bytes
+(=0x9C9B0=), SHA-256
+=ab48edc40b5de0f9606341320764fce33d38bd7bfdb00a769066b119310f3ac5=.
+The field loader received it, verified its transfer CRC, verified the complete
+flash readback, committed the record, and the device configured from
+=0x100000=.
+
+Addresses in the generated memory map and the controller's boot-address write
+are byte addresses. The low two address bits must be clear. Previous-state
+read sources report the address shifted left by two, which is why a correct
+write of =0x100000= can later appear as =0x400000=.
+
+*** A SOF-based remote-update JIC is refused; a raw-data JIC boots
+
+=quartus_cpf= will not build a remote-update =.jic= unless the factory page
+starts at =0x20=:
+
+: Error (23065): Remote update mode must have a factory configuration page
+: (Page 0) and the page address must start at 0x20.
+
+Built to that rule — factory at =0x20=, application at =0x100000=, both
+compressed, page flags 1 and 2 — and written with CRC verification, *the device
+does not configure from it*. The SOF-page conversion adds its own 32-byte lead-in
+after the requested start, so the configuration stream begins at =0x40= rather
+than at the address-zero path this board follows.
+
+The POF converter does not impose that placement. =two_image.cof= builds a
+page-aware POF whose map starts factory at =0x000000= and application at
+=0x100000=. Quartus rejects that POF as a direct JIC input, but supports Intel
+HEX as raw JIC data. The manufacturing path therefore converts the POF to
+=.hexout= and gives it to =manufacturing_jic.cof= as a =hex_block=. This wraps
+the bytes rather than rebuilding their page layout.
+
+The result is measured rather than inferred. The JIC's generated RPD matches all
+1,807,235 bytes of the page-aware POF's RPD and pads the remaining EPCQ16 space
+with =0xFF=; both conversions report data checksum =0x0D6BB35B=. JTAG indirect
+programming completed with CRC verification. A separate full-device =EI=
+Examine capture matched every byte below the boot-state sector; the existing
+16-byte record at =0x1F0000= was preserved because that otherwise blank sector
+was not part of the programmed configuration data.
+
+Two physical power cycles close the behavioral half. With the record aimed at
+application, cold power-on reached the application and serviced its watchdog;
+=GOLDEN=, =SWITCH= and =GOLDEN= then traversed both pages. With the record aimed
+at golden, a second cold power-on directly reached recovery and answered
+=STATUS= without a JTAG SOF load.
+
+=two_image_jic.cof= remains committed as the negative probe. The deployment
+source is =manufacturing_jic.cof=, generated through =make cfgmem=. MSEL is not
+implicated: Active Serial is already the supported remote-update scheme.
+
+*** Handover proven
+
+A deliberate handover into =0x100000= completed on hardware on 2026-08-19.
+The recovery image reported =slot application, attempts 00= and triggered the
+reconfiguration. The JTAG UART disconnected, reconnected, and then reported
+=running the field-updatable image=. Register 0 source 0 changed from =000000=
+to =000001=, the arbiter reported =running the application image=, and the
+image remained running.
+
+The same result was repeated after the application page was installed through
+the field loader rather than Quartus. That run closed the complete path:
+receive, erase, transformed write, full readback CRC, record commit,
+reconfiguration, and application-role detection.
+
+** The remote update controller
+
+Instantiated, driven from the processor, and read back on hardware
+2026-08-18. It selects which page the device configures from; it does not write
+flash. The two are easy to confuse and are not related.
+
+*** Registers
+
+The register index is bits =[4:2]= of the word address and the two bits below
+it select the *read source*, so each register spans four words — sixteen bytes
+— rather than one. Byte offset from the controller's base is therefore
+=index * 16 + source * 4=.
+
+| Index | Byte offset | Register |
+|-------+-------------+----------|
+| 0 | 0x00 | master state machine current state / mode |
+| 1 | 0x10 | force early CONF_DONE |
+| 2 | 0x20 | watchdog timeout |
+| 3 | 0x30 | watchdog enable |
+| 4 | *0x40* | *boot address* |
+| 5 | 0x50 | force internal oscillator |
+| 6 | 0x60 | reconfiguration trigger conditions |
+| 7 | 0x70 | control — =0x70= resets the timer, =0x74= triggers reconfiguration |
+
+*** A written value comes back on read source 3
+
+Writing a parameter and reading it back at source 0 returns zero, which reads
+exactly like a write that did not happen. The value is at *source 3*.
+
+Measured on hardware, with two registers so that this is a property of the
+interface rather than of one register:
+
+| Wrote | Source 0 | 1 | 2 | 3 |
+|-------+----------+---+---+---|
+| boot address =0x123400= | 000000 | 00000c | 00000c | *123400* |
+| watchdog timeout =0x0abcde= | 000000 | 000003 | 000000 | *000cde* |
+
+The watchdog value comes back truncated to =0xcde= because that field is twelve
+bits wide; the boot address is twenty-four and comes back whole in the recovery
+image.
+
+One application-mode observation is still unexplained. After booting from
+=0x100000=, writing boot address =0x100000= returned =0x100400= at source 3.
+The application does not trigger another handover, so this did not affect the
+successful run. Do not treat source-3 boot-address readback as a universal
+write acknowledgement until the extra =0x400= is explained.
+
+*** Two parameters have to be enabled, and one conduit connected
+
+None of the above works on a default instantiation.
+
+- =m_support_write_config_check= is *false* by default on both the controller
+  and the core. Without it there is no write path between them at all, every
+  register reads zero, and nothing distinguishes that from a broken bus. It
+  must be set on *both* instances, and =write_param= and =data_in= connected.
+- =read_source= must be connected controller to core. The vendor's own composed
+  IP wires it for Cyclone IV and Cyclone 10 LP and for no other family, so it
+  is easy to omit and it only warns.
+
+*** Reconfiguration proven
+
+Writing the control register at =0x74= triggers reconfiguration. This has been
+observed repeatedly as a JTAG UART disconnect. With the corrected application
+page at =0x100000=, the UART reconnects to the field-updatable image and the
+current-mode source changes from =000000= to =000001=.
+
+** Factory programming versus field update — two different paths
+
+These were conflated in the first draft of this document and they are not the
+same problem.
+
+*This was written as fact and is not one.* The claim was that a field update
+writes raw compressed bitstream bytes into the application slot through the ASMI
+wrapper, points the boot address at them, and never involves =quartus_cpf=.
+
+Measured 2026-08-19: with a verified compressed =.rbf= in the slot and the boot
+address aimed correctly at it, the device refuses to configure and falls back
+to the factory image. The application page must be extracted from the
+remote-update =.rpd= produced by the committed =.cof= setup. Before writing it
+through ASMI, every byte must be bit-reversed to convert from serial-wire order
+to the ASMI byte interface's order. Readback is reversed again before checking
+the image CRC.
+
+*Factory programming does* — a =.jic= is how both images reach a blank device
+over JTAG, through the FPGA acting as a serial flash loader. =make cfgmem=
+builds it in three conversions: the two SOFs become one page-aware POF, the POF
+becomes Intel HEX, and the HEX becomes raw data inside the JIC. The intermediate
+POF also emits the RPD from which the field-published application page is cut.
+
+Both pages are a deployment dependency, not a convenience. Recovery at address
+zero is what guarantees cold start; the marked application page is what makes
+remote handover possible. The JIC path is manufacturing-only and does not alter
+the ASMI wrapper's field-write floor at =0x100000=.
+
+** The recovery path
+
+*Identified and demonstrated on 2026-08-18.* It is JTAG plus the serial flash
+loader, and unlike the Arty's JP4 it needs nothing moved.
+
+| Step | Command |
+|------+---------|
+| Build the image | =make cfgmem= — page-aware POF → Intel HEX → raw-data JIC |
+| Write it | =make flash= — =quartus_pgm -m jtag -o "IPV;<image>.jic"= |
+| Examine it | =quartus_pgm -m jtag -o "ei;<capture>.jic;EPCQ16"= |
+| Erase the device | =quartus_pgm -m jtag -o "IRB;<image>.jic"= |
+
+The =I= prefix is what makes this work: the FPGA is configured over JTAG with a
+serial flash loader and then used as a bridge to the configuration device. It
+therefore depends on nothing that is already on that device, which is what makes
+the path unconditional. MSEL stays strapped to AS throughout; JTAG configuration
+reaches the FPGA regardless.
+
+/In =quartus_pgm= option strings, =R= is erase and =E= is examine./ Through
+the JTAG serial-flash loader, the valid Examine operation is =EI=; =IE= is an
+illegal ordering. The output JIC must be a disposable copy because Examine
+writes the captured device contents into it.
+
+*Demonstrated, not argued.* With the device erased the FPGA came up
+unconfigured and the JTAG UART was absent, while =jtagconfig= still enumerated
+the cable and the device. Restoring with =make flash= brought the board back to
+running the image from flash. The blank-check that reported the device empty was
+controlled against the programmed device, where it fails.
+
+** Unconfirmed -- and the probe for each
+
+| Fact | Why it matters | Probe |
+|------+----------------+-------|
+| Whether the boot address must be page- or sector-aligned | decides where a slot may begin | write an unaligned address to the controller on hardware and see whether it configures |
+| Whether a return to the factory page loads it directly or falls back after failing at =0x000020= | decides whether the boot address the code writes for golden matters | read register 6 (trigger conditions) after a =GOLDEN= |
+| The time the watchdog count =0x800= stands for | decides how long an application image may take to come up | measure the time from a handover into a hanging image to the return of recovery |
+
+** Provenance
+
+Device facts read from =vendor/doc/SCH-TEI0009-02-055-8CA.pdf=. Image sizes
+measured with =quartus_cpf= via =make cfgmem= on Quartus Prime Lite 22.1std.0.915.
+The ASMI interface finding is from =altera_asmi_parallel_hw.tcl= in that install.

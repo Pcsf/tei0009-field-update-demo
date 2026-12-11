@@ -1,0 +1,309 @@
+#+TITLE: updater — the field-update design
+#+OPTIONS: toc:2 num:nil
+
+* Purpose
+
+Update the firmware in a TEI0009 over Ethernet, from a board that may have no
+console and no cable, without ever being able to leave it unbootable.
+
+Everything here follows from one property: *the board must survive any
+interruption*. Power can be pulled, the network can drop and the operator can
+send the wrong thing at the wrong moment, and the next start still comes up
+running something.
+
+Contracts live in [[file:../doc/][=doc/=]] and are the authority; this file is how to drive it.
+The plain-terms description of the mechanism, with the figures, is in the
+[[file:../README.org][top-level README]].
+
+* How it is arranged
+
+| Device | Holds | Reachable by |
+|---+---+---|
+| EPCQ16, 2 MiB | both bootable images and the boot-state record | the configuration logic, and the processor through the ASMI wrapper |
+| IS25LP128F, 16 MiB | the staged download, before it is trusted | the processor only — the configuration logic cannot see it |
+
+The staging device plays no part in booting, so a corrupt or half-written
+download cannot stop the board coming up. Addresses and write rules:
+[[file:../doc/icd_flash_map.org][=icd_flash_map.org=]].
+
+#+begin_example
+                 +------------------------- FPGA --------------------------+
+  25 MHz ------->| Nios V/m, 192 KiB on-chip RAM, JTAG UART                |
+                 |    |                                                    |
+                 |    +-- LiteEth MAC (AXI-Lite) --- MII ---> KSZ8081 PHY -+--> RJ45
+                 |    +-- ASMI wrapper + write guard -------> EPCQ16       |
+                 |    +-- SPI master, 6.25 MHz -------------> IS25LP128F   |
+                 |    +-- remote update controller (boot address, watchdog,|
+                 |    |   reconfiguration trigger)                         |
+                 |    +-- PIO -----------------------------> LEDs          |
+                 |  RTL counter (no processor) ------------> led(12)       |
+                 +----------------------------------------------------------+
+#+end_example
+
+** Directory layout
+
+| Path | What |
+|---+---|
+| =hdl/top.vhd= | top level: pins, the Platform Designer system, the RTL heartbeat |
+| =rtl/= | hand-written VHDL: the ASMI wrapper with the write guard, the LiteEth wrapper |
+| =ip/= | Platform Designer component descriptions for those two |
+| =system/build_system.tcl= | the script that generates the Platform Designer system |
+| =constraints/= | pins, timing, and the remote-update configuration settings |
+| =sw/flashprobe/= | the updater software (one program for both images) |
+| =sw/lwip_port/= | lwIP configuration for this board |
+| =tb/= | the ASMI wrapper testbench |
+| =images/= | conversion setups and the two =.sof= files the flash image is built from |
+| =scripts/= | the constraints drift check and a =cmake= wrapper that adds size flags |
+
+* Features
+
+- *An ordered install.* Verify over the network, stage, verify the staged bytes,
+  aim the boot record at golden, erase and program the application page, verify
+  the installed bytes, and only then commit. The order is the safety property,
+  not a description — a counter tripwire aborts the run if anything touched the
+  configuration device before staging verified.
+- *Integrity and version, both enforced.* SHA-256 and exact length are checked
+  before any flash write and again after; a downgrade is refused. An equal
+  version is not trusted on the version claim — the installed slot is hashed
+  first.
+- *A control channel over UDP*, four verbs, no operands, role-gated, so a board
+  with no cable can still be queried and driven. See [[file:../doc/icd_control_channel.org][=icd_control_channel.org=]].
+- *A boot arbiter* that decides by asking "am I the application image", counts
+  handover attempts, and falls back to golden by itself. See
+  [[file:../doc/icd_boot_arbiter.org][=icd_boot_arbiter.org=]].
+- *Two heartbeats*, one from the processor and one from pure RTL, so a stopped
+  processor is distinguishable from a stopped board at a glance.
+
+* Limitations
+
+- *The control channel is unauthenticated by design.* What is verified is
+  firmware integrity and version, not who is asking. A client can cause an
+  install of the already-published image and can commit the boot record; it
+  cannot name a file, an address or a length, and it cannot write the
+  configuration device outside the application page and the boot-state sector. Reasoning: [[file:../doc/icd_control_channel.org][=icd_control_channel.org=]], section Security posture.
+- *No downgrade over the network.* Verbs take no operands, so the reference
+  design's =UPDATE FORCE= is not carried over. A board that must go backwards
+  needs a manifest with a higher version, or JTAG.
+- *Both images must fit 2 MiB, compressed.* Compression is what makes the layout
+  exist, not an optimisation.
+- *Nios V/m is licensed IP.* Without the licence the build reports success and
+  writes no programming file — check =build/quartus_proj/output_files/= for the
+  =.sof=, never the exit status.
+- *The factory page is not refreshed by any routine step.* =make program=,
+  =niosv-download= and the field pipeline all touch the other image. A factory
+  page older than the record format will silently discard =installed_version=
+  when the board falls back to it.
+- *Diagnostics block when detached.* With =CONSOLE_DIAGNOSTICS=1= the processor
+  parks in a JTAG UART write once the FIFO fills and no terminal is attached —
+  the software heartbeat freezes lit while the RTL one keeps blinking. Unattended
+  builds must set it to =0=, which compiles the console out entirely.
+
+* Building
+
+Set options by editing =project.mk=, not on the command line. The relevant
+switches are in =NIOSV_flashprobe_DEFINES=:
+
+| Define | Use |
+|---+---|
+| =IMAGE_IS_PAYLOAD= | 1 for the application-page build, 0 for the recovery build. Console text only — the role comes from hardware |
+| =CONSOLE_DIAGNOSTICS= | 1 only for an attended run with a terminal attached |
+| =PIPELINE_PROBE= | 1 to run an install once at start, instead of waiting for a verb |
+| =PROTECTED_REGION_PROBE= | 1 to attempt a golden-region write each loop and watch it be refused |
+
+The fault campaign uses four more, each for the row named in
+[[file:../doc/fault_campaign.org][=fault_campaign.org=]]: =APPLICATION_HANG_BEFORE_ACCEPT= (the application
+image hangs before it reports a good start), =PIPELINE_PAUSE_BEFORE_COMMIT= (stop
+after the installed image is verified, before the record is committed),
+=BOOTSTATE_PAUSE_AFTER_ERASE= (stop between the erase and the program of the
+record) and =ASMI_POWER_CUT_TRACE= (console marks for timing a power cut).
+=ARBITER_PROBE= is a bring-up exercise, and a destructive one: it erases and
+writes the start of the application page and deliberately damages the
+boot-state record to show each degraded case, so it is never set on a board
+whose installed image matters. The remaining switches are bring-up probes; all
+are 0 in the shipped =project.mk=, and
+=APPLICATION_ERASE_PASSES= and =APPLICATION_PROGRAM_REPEATS= are 1.
+
+The software build needs =cmake= and =riscv32-unknown-elf-gcc= on the path, and
+the =vendor/lwip= submodule checked out.
+
+#+begin_src sh
+export _JAVA_OPTIONS="-Djava.awt.headless=true"   # or the BSP step fails after a clean
+make sta            # synthesise, fit, assemble, time
+make niosv-apps     # rebuild only the software
+make program        # configure the FPGA over JTAG (volatile)
+#+end_src
+
+=make program= loads the image just built into the FPGA; it is gone at
+power-off and the flash is not touched. Writing the flash is
+[[*Rebuilding the configuration images][further down]].
+
+To download software onto an already-configured board:
+
+#+begin_src sh
+export PATH=/opt/intelFPGA_lite/22.1std/niosv/bin:$PATH
+niosv-download -r -g build/niosv/flashprobe/build/flashprobe.elf
+#+end_src
+
+With =CONSOLE_DIAGNOSTICS=1=, attach the terminal in the same step — leaving a
+gap wedges the processor:
+
+#+begin_src sh
+niosv-download -r -g build/niosv/flashprobe/build/flashprobe.elf && nios2-terminal
+#+end_src
+
+* Driving the board
+
+From the host, using the helper in [[file:../host/ctl.sh][=host/ctl.sh=]]. *Run these from the repository
+root.* Verbs are case-insensitive and take no arguments; =BOARD= and =PORT=
+override the defaults =192.168.1.50:6100=.
+
+The board's network identity is compiled in: address =192.168.1.50/24=, and it
+fetches updates from a TFTP server at =192.168.1.215=. The host that serves the
+files must have that address.
+
+#+begin_src sh
+./host/ctl.sh STATUS     # role, slot, reason, attempts, version, and flash counters
+./host/ctl.sh UPDATE     # fetch, verify, stage, verify, install, verify, commit
+./host/ctl.sh SWITCH     # reconfigure into the application image
+./host/ctl.sh GOLDEN     # record golden, then request recovery reconfiguration
+#+end_src
+
+=UPDATE= answers twice — =OK UPDATE started= at once, then the result minutes
+later — because a single reply after a long silence is indistinguishable from a
+board that ignored the request.
+
+A successful =UPDATE= leaves the board running recovery, with the record
+pointing at the new image: it starts at the next =SWITCH= or the next power-on.
+
+** Publishing an image to install
+
+#+begin_src sh
+sudo install -m 0644 updater/images/application_page.bin /srv/tftp/update.bin
+sha256sum /srv/tftp/update.bin        # the digest for the manifest below
+#+end_src
+
+The image may be at most 983,040 bytes. Then write =/srv/tftp/update.sha=, with
+a version *higher* than the installed one or the install is refused (an equal
+version is accepted only to confirm or repair what is installed):
+
+#+begin_example
+manifest 1
+sha256 <64 hex digits>
+length <bytes>
+version 0x00020004
+#+end_example
+
+[[file:../host/README.org][=host/setup_tftp.sh=]] does the copying and then checks that the published
+manifest's length and digest match the published image (after the copy: a
+mismatch is reported, not prevented):
+
+#+begin_src sh
+./host/setup_tftp.sh update.sha updater/images/application_page.bin
+#+end_src
+
+Confirm the server really serves it before trusting the board:
+
+#+begin_src sh
+curl -s tftp://<host>/update.sha
+#+end_src
+
+** A typical update
+
+#+begin_src sh
+./host/ctl.sh STATUS     # note installed=...
+./host/ctl.sh UPDATE     # wait for the second reply
+./host/ctl.sh STATUS     # installed= should now be the new version
+./host/ctl.sh SWITCH     # boot it
+./host/ctl.sh STATUS     # role=APPLICATION
+./host/ctl.sh GOLDEN     # go back, if it misbehaves
+#+end_src
+
+* Rebuilding the configuration images
+
+The application page is cut out of a two-image conversion, not built directly.
+
+#+begin_example
+  build with IMAGE_IS_PAYLOAD=0 -> images/recovery.sof ----+
+  build with IMAGE_IS_PAYLOAD=1 -> images/application.sof -+
+                                                           |
+                                    images/two_image.cof   v
+                          +----------------------------------------+
+                          | recovery.pof      page-aware, both     |
+                          |                   images compressed    |
+                          | recovery_auto.rpd raw flash contents   |
+                          | recovery.map      where each page lies |
+                          +-------+----------------------+---------+
+                                  |                      |
+                      Intel HEX   v                      v  bytes from 0x100000 on
+              build/config/recovery.hexout        images/application_page.bin
+                                  |                (what the field update
+        images/manufacturing_jic.cof               publishes as update.bin)
+                                  v
+                       images/recovery.jic --- make flash ---> EPCQ16 over JTAG
+                       (whole device: factory page + application page)
+#+end_example
+
+After changing the design:
+
+#+begin_src sh
+# 1. build with IMAGE_IS_PAYLOAD=1, then:
+cp build/quartus_proj/output_files/updater.sof images/application.sof
+# 2. build with IMAGE_IS_PAYLOAD=0, then:
+cp build/quartus_proj/output_files/updater.sof images/recovery.sof
+# 3. build the page-aware POF, convert it to Intel HEX, and wrap those exact
+#    bytes in the manufacturing JIC declared by FLASH_COF
+make cfgmem
+# 4. cut Page_1 from the POF's fresh RPD output for field publication
+tail -c +1048577 recovery_auto.rpd > images/application_page.bin
+#+end_src
+
+Then write the whole device, which also replaces the factory page:
+
+#+begin_src sh
+make flash          # program and verify the EPCQ16 with images/recovery.jic
+make flash-erase    # erase the EPCQ16 and blank-check it
+#+end_src
+
+The conversion setups name their files by absolute path under =/workspace=, so
+=make cfgmem= works only with the repository mounted there (the build container
+does that).
+
+The map and automatic RPD are named after the *output*, not after the =.cof=.
+=two_image.cof= writes =recovery.pof= and =recovery_auto.rpd= in this directory;
+=two_image_jic.cof= writes its outputs under =images/=. Reading the latter after
+running the former silently extracts stale bytes.
+
+=FLASH_COF= makes =make cfgmem= use the manufacturing conversion. The first
+conversion, =two_image.cof=, creates the page-aware POF with factory at
+=0x000000= and application at =0x100000=. Quartus cannot wrap that POF directly
+as JIC, so the make rule converts it to Intel HEX; =manufacturing_jic.cof= then
+places those bytes unchanged into a JTAG-indirect image. This keeps factory
+programming reproducible without weakening the field updater's golden-region
+write guard.
+
+=two_image_jic.cof= is retained as the negative probe, not as a deployment
+artifact. Quartus forces its factory page to =0x20= and leaves another 32-byte
+gap before the configuration stream; physical power-cycle tests leave the FPGA
+unconfigured. The deployable =images/recovery.jic= is generated from the POF's
+raw contents instead. See [[file:../doc/icd_flash_map.org][the flash-map ICD]]
+and the F5/F10 results in [[file:../doc/fault_campaign.org][the fault campaign]].
+
+* Checking it still holds
+
+#+begin_src sh
+./host/hostile.sh                     # malformed, oversized and flooded traffic (from the repo root)
+make -C test/manifest              # host tests for the manifest parser
+make -C test/bootstate             # boot-state record and format migration
+make -C test/sha256                # known-answer and chunk independence
+#+end_src
+
+The ASMI Avalon testbench runs under GHDL: set =TOOLCHAIN := ghdl= in
+=updater/project.mk=, then =make test=. Its exit status is the verdict, failing on
+any check or on a run that stops before =ALL TESTS PASSED=. Under the default
+=quartus= toolchain =make test= refuses, since that toolchain has no tests.
+
+The build refuses to run if the generated LiteEth constraints have changed since
+they were hand-translated into =constraints/timing.sdc=: =make synth= runs
+=scripts/check_sdc_drift.sh= first (the =sdc-drift-check= target). After a
+regeneration, update =timing.sdc= and re-record the digest as described in
+[[file:../ip/liteeth/README.org][=ip/liteeth/README.org=]].

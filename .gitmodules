@@ -1,0 +1,6 @@
+[submodule "mk"]
+	path = mk
+	url = ../makefile_project_template.git
+[submodule "vendor/lwip"]
+	path = vendor/lwip
+	url = https://github.com/lwip-tcpip/lwip.git

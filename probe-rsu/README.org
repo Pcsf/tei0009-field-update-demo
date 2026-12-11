@@ -1,0 +1,53 @@
+#+TITLE: probe-rsu — does remote system upgrade build on Quartus Lite?
+#+OPTIONS: toc:nil num:nil
+
+* Purpose
+
+A licence probe, not a functional design. It answers one question: can
+=altera_remote_update= — the controller that selects which configuration page
+the device boots from — be instantiated, fitted and *assembled* on Quartus Prime
+Lite, or is it licensed IP that produces no programming file?
+
+The answer is yes, it is free, and the whole field-update design depends on that
+being true.
+
+* Features
+
+- A small Platform Designer system: the remote-update controller with its
+  Avalon-MM interface, and the minimum around it to give it a bus master (a
+  Nios V/m, 32 KiB of on-chip RAM and a JTAG UART).
+- Nothing is exported beyond the clock. The probe answers a licence question, so
+  there are no pin assignments and no board contract.
+
+* How to read it
+
+The result is the *artefact*, not the log. On Quartus Lite an unlicensed IP
+still synthesises, still fits, and the assembler still reports "successful, 0
+errors" — while writing no programming file at all.
+
+#+begin_src sh
+make sta
+ls build/quartus_proj/output_files/*.sof     # this is the answer
+grep -E "Warning \((115003|12192)\)" build/quartus_proj/output_files/*.asm.rpt
+#+end_src
+
+A =.sof= present and neither warning in the assembler report means every IP in
+the system is licensed. Warning 115003 is unlicensed IP; 12192 is no evaluation
+mode. Because the system also contains a Nios V/m, which does need a licence, a
+missing =.sof= here points at the processor licence first, not at the
+remote-update controller.
+
+* Limitations
+
+- Proves nothing about whether the controller *works* — only that it can be
+  built. The functional evidence lives in the updater and in
+  [[file:../doc/icd_boot_arbiter.org][=doc/icd_boot_arbiter.org=]].
+- Not loadable onto the board in any meaningful sense; there are no pins.
+
+* Using it
+
+#+begin_src sh
+export _JAVA_OPTIONS="-Djava.awt.headless=true"
+make sta
+make clean
+#+end_src

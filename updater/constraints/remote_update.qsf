@@ -1,0 +1,7 @@
+# Without this the configuration logic is in standard mode: it boots address 0
+# and ignores the boot address the remote update controller is given, which
+# looks exactly like a handover that fires and goes nowhere.
+#
+# The assignment keeps a Stratix III name across every family that has the
+# feature; it is the right one for Cyclone 10 LP.
+set_global_assignment -name STRATIXIII_UPDATE_MODE "Remote"

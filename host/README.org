@@ -1,0 +1,80 @@
+#+TITLE: host — tools that drive the board from this side
+#+OPTIONS: toc:nil num:nil
+
+They talk to the board over the network and need no JTAG cable. The examples
+are written to be run from the repository root.
+
+| Script | What it does |
+|---+---|
+| =ctl.sh VERB= | sends one control-channel verb and prints the reply |
+| =hostile.sh= | malformed, oversized and flooded traffic, then differences the flash counters |
+| =setup_tftp.sh [UPDATE.SHA UPDATE.BIN]= | prepares the TFTP root the updater fetches from |
+| =send_image.sh IMAGE= | wraps an image for the console loader of the pre-network bring-up |
+
+=ctl.sh= and =hostile.sh= take the board from =BOARD= and =PORT= (defaults
+=192.168.1.50= and =6100=). =setup_tftp.sh= takes the TFTP root from
+=TFTP_ROOT= (default =/srv/tftp=).
+
+* ctl.sh
+
+#+begin_src sh
+./host/ctl.sh STATUS
+./host/ctl.sh UPDATE     # answers twice: "started", then the result minutes later
+./host/ctl.sh SWITCH
+./host/ctl.sh GOLDEN
+#+end_src
+
+It waits 5 s for the reply to =STATUS=, =SWITCH= and =GOLDEN=, and up to 900 s
+for each of the two replies to =UPDATE=. On a timeout it prints =<no reply>= and
+exits 1. An =UPDATE= that the board refuses at once gets only one reply, so the
+script then waits out the second one before it exits.
+
+=nc= is not installed on the bench machine, which is why this exists rather than
+an =nc= one-liner.
+
+* hostile.sh
+
+Exits non-zero if any flash counter moved or the board stopped answering, so it
+is usable as a check rather than only as a report.
+
+#+begin_src sh
+./host/hostile.sh; echo "exit=$?"
+#+end_src
+
+It needs =python3=. It sends 17 malformed requests, 7 oversized datagrams and a
+flood of 5,000 datagrams, then compares =cfg_erase=, =cfg_write=, =stg_erase=,
+=stg_write= and =refused= before and after.
+
+The counters it reads are only meaningful with =PROTECTED_REGION_PROBE=0=;
+otherwise the board's own golden-region probe increments them every loop and
+buries the result. The flood contains valid =UPDATE= verbs: on a board in the
+recovery role with an installable image published, one of them starts a real
+install, which moves the counters. Run it with no newer image on the server.
+
+* setup_tftp.sh
+
+#+begin_src sh
+./host/setup_tftp.sh                         # the two transfer-test files only
+./host/setup_tftp.sh update.sha update.bin   # also publish a manifest and its image
+#+end_src
+
+It installs into =TFTP_ROOT= with =sudo install=: =probe.txt= (768 bytes) and
+=probe_1024.txt= (1024 bytes) for the transfer probes, and, when given a
+manifest and an image, those two as =update.sha= and =update.bin=. It then
+checks whatever =update.sha= and =update.bin= are in the root: format line,
+length and SHA-256 must agree with the image. The check runs *after* the copy,
+so on =published manifest does not match update.bin= the mismatching pair is
+already being served and has to be replaced. It needs a command named =python=.
+It does not start a TFTP daemon; the board expects one at =192.168.1.215=.
+
+* send_image.sh
+
+#+begin_src sh
+./host/send_image.sh image.bin > wrapped.bin
+#+end_src
+
+It writes the image to standard output behind a header (=IMG1=, length, CRC-32).
+Only a firmware build with =LOADER_MODE=1= reads that stream, from the JTAG
+UART; the default build has it off. The loader's progress text needs
+=CONSOLE_DIAGNOSTICS=1= as well. It predates the
+network path and is kept for bring-up.

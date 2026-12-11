@@ -1,0 +1,205 @@
+#+TITLE: Boot arbiter — which image runs, and who decides
+#+OPTIONS: toc:2 num:nil
+
+* Boot Arbiter — ICD (Interface Control Document)
+
+*Module:* the start-of-day decision in the Nios V updater on Trenz TEI0009-02
+*Companions:* [[file:icd_flash_map.org][=icd_flash_map.org=]] — where the record and the images live ·
+[[file:icd_control_channel.org][=icd_control_channel.org=]] — the verbs that steer this
+
+---
+
+** Why this is not the Arty arbiter
+
+The Arty design rests on a hard ARM PS: a BootROM that searches the flash, an
+FSBL that can be hooked, and a MultiBoot register that selects a slot. The
+Cyclone 10 LP has none of those. Image selection here is the =altera_remote
+update= controller and nothing else, driven from the soft core over Avalon, and
+the "arbiter" is therefore software that runs *after* configuration rather than
+a hook inside it.
+
+That difference sets the shape of everything below. The board always configures
+from whichever page the controller was last aimed at; a running image can only
+change what happens *next*.
+
+---
+
+** The role decision
+
+| | |
+|---+---|
+| *Question asked* | "am I the application image" |
+| *Never asked* | "am I not golden" |
+| *Source* | the controller's current-mode register, read source 0, bit 0 |
+| *Observed* | =0x000000= running the factory page · =0x000001= running the application page |
+
+The two questions are the same only while there are exactly two images, and the
+design this was ported from shipped that defect in two files at once. There is
+exactly one site that asks — =arbiter_is_application_image()= — and every other
+caller phrases its own question in terms of it. That single site is greppable,
+and ISC-7 exists to keep it single.
+
+*The role is hardware, not a build flag.* The same firmware binary answers
+=RECOVERY= from the factory page and =APPLICATION= from the application page.
+=IMAGE_IS_PAYLOAD= changes one console string and nothing else; it must never
+be consulted for a decision.
+
+---
+
+** The record
+
+Layout, address and write cost are in [[file:icd_flash_map.org][=icd_flash_map.org=]], section *The boot-state
+record*. What the arbiter uses:
+
+| Field | Meaning to the arbiter |
+|---+---|
+| =slot= | which image to run: golden or application |
+| =attempts= | handovers begun without one of them reporting success |
+| =reason= | why golden is running, when it is: none, attempts exhausted, or an operator asked |
+| =installed_version= | the last committed manifest claim; the arbiter does not read it, the control channel and the pipeline do |
+
+=reason= is reported by =STATUS= rather than only written, because a record that
+carries why and an interface that cannot say why is a field that cannot be
+verified.
+
+---
+
+** The decision, in order
+
+#+begin_example
+                         start
+                           |
+                 read the boot-state record
+                           |
+              usable? --no--> rewrite it as golden, 0 attempts
+                 |            (rewrite failed: stay in this image, no decision)
+                yes
+                 |
+        am I the application image?  (hardware register, not a build flag)
+            |                    |
+           yes                   no  (running the factory page)
+            |                    |
+   reset the watchdog       record asks for the application?
+   clear attempts/reason        |                 |
+   keep running                 no               yes
+                                |                 |
+                          stay in golden     attempts >= 3?
+                          report why            |        |
+                                               yes       no
+                                                |        |
+                                   slot = golden         attempts + 1, write,
+                                   reason = attempts     arm the watchdog,
+                                   stay in golden        reconfigure at 0x100000
+#+end_example
+
+Before the first question the record is read. A record that cannot be used
+(never written, damaged, older or newer format, unreadable) is replaced by
+golden with zero attempts and rewritten; if that rewrite fails the decision is
+not taken and the running image stays.
+
+1. *Am I the application image?* If yes, this start is the success the counter
+   was waiting for: reset the watchdog timer, clear =attempts= and =reason= if
+   either is set, write the record only if it changed, and run.
+2. *Does the record ask for the application slot?* If no, run golden and, if
+   =reason= says so, report why.
+3. *Otherwise hand over* — see below.
+
+Writing the record only when a field actually changed is deliberate: every write
+costs a full erase of the boot-state sector, and a start that changes nothing
+must not spend one. This holds for the application image's start; a handover
+always writes, because it always changes =attempts=.
+
+*** Handing over
+
+| Condition | Action |
+|---+---|
+| =attempts >= BOOT_ATTEMPTS_MAX= (3) | give up: set =slot=golden=, =attempts=0=, =reason=attempts=, write, run golden |
+| otherwise | =attempts++=, write, then reconfigure into the application page |
+
+The increment is written *before* the reconfiguration, because the reconfiguration
+does not return. An image that hangs never gets to clear the counter, and it
+never resets the watchdog that the handover armed, so the device itself returns
+to the factory page. Three such starts later the record sends the board to
+golden by itself -- and the reason survives the reset that carries the decision
+out, which a console message could not.
+
+If the record cannot be written, the arbiter does not hand over: it prints
+=could not record the attempt; not handing over= and stays in golden. If the
+reconfiguration call returns, it prints =the handover did not take= and the
+recovery image keeps running.
+
+---
+
+** Reconfiguring — the register sequence
+
+Byte addresses of the two pages are in [[file:icd_flash_map.org][=icd_flash_map.org=]]; the factory page
+begins at =0x000000= and the application page at =0x100000=. The code writes
+=0x100000= for an application handover and =0x000020= for a return to the
+factory page; the second value does not match where the factory page is, and
+the flash-map ICD says what is and is not known about that.
+
+The controller's registers are *not* one word each. The register index is bits
+=[4:2]= of the word address and the two bits below select which of four read
+sources answers, so each register spans sixteen bytes:
+
+#+begin_src c
+#define RU_REG(i, src)  (RU_BASE + ((i) * 16u) + ((src) * 4u))
+#+end_src
+
+| Index | Register | Written as |
+|---+---+---|
+| 0 | current mode | read only — the role decision |
+| 1 | early CONF_DONE | 1 before triggering |
+| 2 | watchdog timeout | =0x800=, only for an application handover |
+| 3 | watchdog enable | 1 for an application handover, 0 for a return to the factory page |
+| 4 | boot address | the byte address itself, low two bits clear |
+
+The trigger is a separate word at =RU_BASE + 0x74=; writing 1 restarts
+configuration and does not return. A write to =RU_BASE + 0x70= resets the
+watchdog timer.
+
+The order is: watchdog (timeout and enable for the application, disable for the
+factory page), early CONF_DONE on, boot address, trigger.
+
+*The watchdog is what bounds an application trial.* It is armed on the way into
+the application page, and the application image keeps it from expiring: once
+when its arbiter runs at start, then from the main loop. =STATUS= reports the
+number of resets as =wdt_kick=. An application image that hangs stops resetting
+it and the device returns to the factory page. The recovery image does not
+service the watchdog, which is why a return to the factory page disables it.
+
+*** The boot-address encoding, and the trap in it
+
+The register holds bits =[23:2]= of a 24-bit byte address. *Write the byte
+address with its low two bits clear.* The previous-boot-address read sources
+report it *shifted up by two*, so a correct write of =0x100000= reads back as
+=0x400000=.
+
+That readback was once taken to mean the register counts words, and "correcting"
+it aimed the device at =0x040000=. A readback is not necessarily in the units of
+the write, and nothing about the register says which way the difference runs.
+Read source 3 returns the value as written and is the one to compare against.
+
+---
+
+** What the control channel may do to this
+
+=SWITCH= and =GOLDEN= write the record and then reconfigure, in that order,
+replying before the trigger because the reply cannot survive it. They are exact
+inverses on =slot=, and neither touches =installed_version= of a valid record:
+the image stays where it is, the record changes which one to run. (=GOLDEN=
+against a record that could not be read writes a fresh record, with
+=installed_version= zero.) Full contract in
+[[file:icd_control_channel.org][=icd_control_channel.org=]].
+
+---
+
+** Verified on this board
+
+| Claim | Observation |
+|---+---|
+| The role is read from hardware | one binary reported =role=RECOVERY mode=000000= from the factory page and =role=APPLICATION mode=000001= from the application page |
+| A handover reaches the application image | =SWITCH= reconfigured and the board came up in the installed image |
+| The return path works from either role | =GOLDEN= reconfigured into the factory page from both roles |
+| The reason survives the reset | after =GOLDEN=, a fresh start read =slot=GOLDEN reason=OPERATOR= |
+| Attempt exhaustion falls back | ISC-8: an image built to hang used up its attempts and the board reported why after the reset |

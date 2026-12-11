@@ -1,0 +1,61 @@
+#+TITLE: Heartbeat LEDs
+#+OPTIONS: toc:nil num:nil
+
+* Heartbeat LED contract
+
+The updater exposes two independent active-high signs of life on the TEI0009.
+They deliberately do not share a software state bit.
+
+| Diode | Board reference | FPGA pin | Owner | Nominal full cycle | Meaning |
+|-------+-----------------+----------+-------+--------------------+---------|
+| D16 | LED_PB4 | C17 | Nios V firmware | 1.0 s | the cooperative firmware polling path is still running |
+| D17 | LED_PB5 | D18 | top-level RTL | 0.671 s / 1.49 Hz | the FPGA is configured and the 25 MHz reference clock is running |
+
+** Software heartbeat
+
+Platform Designer exposes a 12-bit output PIO at =0x00091200=. Offset 0 bit 11
+is the D16 level; writing one lights it and reset clears it. Bits 10 down to 0
+must remain zero so the unused active-high LEDs stay dark. There are no
+interrupts and no write side effects beyond changing that output register.
+Firmware reads the PIO back after every write and increments a mismatch counter
+if any implemented bit differs from the value written.
+
+=softcore_heartbeat_poll()= toggles the PIO every 12,500,000 counts of the Nios V
+memory-mapped =mtime= counter, which is 500 ms at 25 MHz. The normal main loop
+and the shared network pump both call it, so it continues through TFTP
+transfers. It is intentionally cooperative: if firmware blocks in an accessor
+or dead loop, D16 freezes rather than falsely claiming software health.
+
+** Diagnostic-output policy
+
+The JTAG UART can block forever after its transmit queues fill while no terminal
+is attached. A first implementation therefore made D16 blink briefly and then
+freeze while D17 continued. =O_NONBLOCK= was not a sufficient contract because
+Newlib can retry a partial stdio write internally.
+
+The normal unattended build sets =CONSOLE_DIAGNOSTICS=0=.
+=silent_console.c= then resolves =printf=, =puts=, =putchar= and =fputs= to
+application-level no-ops, so execution cannot enter the JTAG-UART write driver.
+Acceptance builds may set =CONSOLE_DIAGNOSTICS=1= while a terminal remains
+attached. Console availability must never be a prerequisite for updating or for
+the software heartbeat.
+
+** RTL heartbeat
+
+A 25-bit unsigned counter in =updater/hdl/top.vhd= increments on every rising
+edge of =clk=. D17 is counter bit 23. It has no CPU, Avalon or reset dependency
+and therefore continues when Nios V execution stalls.
+
+At 25 MHz, bit 23 has a full period of
+=2^24 / 25,000,000 = 0.67108864 s=, or approximately 1.49 Hz.
+
+** Diagnosis
+
+| D16 | D17 | Interpretation |
+|-----+-----+----------------|
+| blinking | blinking | fabric clock and firmware polling both alive |
+| frozen | blinking | FPGA clock alive; firmware is stalled or not polling |
+| frozen | frozen | configuration, reference clock or board power is absent |
+
+These LEDs are diagnostic only. They are not a watchdog and do not participate
+in update commit or boot selection.

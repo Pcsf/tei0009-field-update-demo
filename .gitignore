@@ -1,0 +1,67 @@
+# Build artifacts
+build/
+
+# Generated Makefile fragments (auto-scanned)
+**/Makefile.mk
+
+# Quartus project + output
+*.qws
+db/
+incremental_db/
+output_files/
+greybox_tmp/
+*.qarlog
+*.rpt
+*.summary
+*.smsg
+*.pin
+*.sof
+*.pof
+*.jic
+*.rbf
+
+# Platform Designer / Qsys generated output
+.qsys_edit/
+*_generation.rpt
+*.sopcinfo
+
+# Nios II software build output
+obj/
+mem_init/
+*.elf
+*.map
+*.objdump
+
+# Host-test executables
+/test/manifest/test_manifest
+/test/bootstate/test_bootstate
+/test/sha256/test_sha256
+
+# Simulation
+*.vcd
+*.wlf
+*.log
+transcript
+simulation/
+
+# Vendor documents and archives — large binaries fetched from Trenz.
+# Run vendor/fetch.sh to repopulate; vendor/SHA256SUMS pins what is expected.
+vendor/doc/
+vendor/pcn/
+vendor/hw_design/
+vendor/reference_designs/
+
+# Editor / OS
+*~
+.DS_Store
+
+# Platform Designer output generated outside BUILD_DIR while probing
+probe-tse/system/gen/
+updater/payload.rbf
+updater/recovery.pof
+updater/recovery_auto.rpd
+updater/recovery.map
+updater/images/*.sof
+updater/images/application_page.bin
+updater/application_page.bin
+updater/send_image.sh

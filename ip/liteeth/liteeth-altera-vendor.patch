@@ -1,0 +1,22 @@
+--- a/liteeth/gen.py
++++ b/liteeth/gen.py
+@@ -36,6 +36,7 @@
+ from litex.build.generic_platform import *
+ from litex.build.xilinx.platform import XilinxPlatform
+ from litex.build.lattice.platform import LatticePlatform
++from litex.build.altera.platform import AlteraPlatform
+ 
+ from litex.soc.interconnect import wishbone
+ from litex.soc.interconnect import axi
+@@ -684,7 +685,10 @@
+     # Generate core --------------------------------------------------------------------------------
+     if  "device" not in core_config:
+         core_config["device"] = ""
+-    if core_config["vendor"] == "lattice":
++    if core_config["vendor"] == "altera":
++        toolchain = core_config.get("toolchain", "quartus")
++        platform  = AlteraPlatform(core_config["device"], io=[], toolchain=toolchain)
++    elif core_config["vendor"] == "lattice":
+         toolchain = core_config.get("toolchain", "diamond")
+         platform  = LatticePlatform(core_config["device"], io=[], toolchain=toolchain)
+     elif core_config["vendor"] == "xilinx":

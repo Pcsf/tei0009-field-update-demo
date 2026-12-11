@@ -1,0 +1,30 @@
+#+TITLE: Bare-metal lwIP port
+
+This directory holds the TEI0009 configuration for the lwIP 2.1.3 submodule at
+=vendor/lwip=. The updater uses only the raw ARP/IPv4/ICMP/UDP path, with
+=NO_SYS= and no lwIP timeout service.
+
+The Nios V application generator accepts one non-recursive source directory.
+The =lwip_*.c= symbolic links in =../flashprobe/= therefore select the upstream
+translation units without copying or modifying lwIP. =project.mk= supplies this
+directory and =vendor/lwip/src/include= as include paths.
+
+The LiteEth driver is polling-only. It copies pbuf chains to and from the
+core's 2048-byte SRAM slots (two for receive, two for transmit) and leaves
+cache/DMA coherency out of the design. The Nios V has no data cache.
+=net_pump.c= is the one owner of receive polling and calls =etharp_tmr()=
+explicitly, every =ARP_TMR_INTERVAL= (1000 ms in lwIP 2.1.3); there is no OS
+thread or =sys_check_timeouts()= to do it. (The start-up console line still
+says 5000 ms; the code uses the lwIP constant.)
+
+=tftp_client.c= implements the RFC 1350 read subset: octet mode, fixed 512-byte
+blocks, server TID handling, duplicate acknowledgement, retransmission, the
+zero-byte terminal block and final-ACK dally. Each in-order block goes to a
+callback rather than a whole-file RAM buffer. The updater can therefore stream
+an image larger than on-chip RAM into the separate staging device without ever
+using the bootable flash as download storage.
+
+The pre-write acceptance pass routes those same blocks through =sha256.c= and
+requires both the manifest's exact length and digest. =image_verify.c= has no
+flash dependency. A mismatch or short file therefore returns before any erase
+or program accessor can run; force is not part of this interface.

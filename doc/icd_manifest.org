@@ -1,0 +1,123 @@
+#+TITLE: Update manifest — format 1
+#+OPTIONS: toc:2 num:nil
+
+* Manifest ICD
+
+*Status:* format 1 confirmed unchanged from the Arty design on 2026-08-19.
+
+** Transport
+
+The updater reads =update.sha= from the TFTP server before it accepts any image
+bytes for installation, then the image itself as =update.bin=. The server
+address is compiled in (=192.168.1.215=); nothing on the network can change it.
+The manifest must fit in 256 bytes. A fetch or parse failure ends the update
+before either flash device is written.
+
+The transfer is plain TFTP: octet mode, 512-byte blocks, UDP port 69, a
+one-second timeout, five retries per data block and thirty for the first
+request.
+
+** Format 1
+
+The file is line-oriented ASCII. The first line selects the format; the three
+remaining key/value lines may appear in any order.
+
+#+begin_example
+manifest 1
+sha256 4c86e2b42a0fc8f130a2fe9523aa5aeabcfeebd1ccd81d9808217932f4205292
+length 4297288
+version 0x00020001
+#+end_example
+
+This example shows the format only. Its length is the one used by the parser
+tests and the first network probe; it is larger than the application page, so
+the install pipeline on this board would refuse it.
+
+| Key | Contract |
+|-----+----------|
+| =manifest= | Must be first and have the decimal value =1= (leading zeros are accepted). Any other format is refused. |
+| =sha256= | Exactly 64 hexadecimal digits, decoded to 32 bytes. |
+| =length= | Decimal byte count that fits an unsigned 32-bit value. The parser accepts any such value; the pipeline then refuses zero and anything above =0xF0000= (983,040 bytes), the capacity of the application page. |
+| =version= | =0x= followed by one to eight hexadecimal digits. Compared as an unsigned 32-bit value. |
+
+Blank lines and CRLF are accepted. Missing, duplicate and unknown keys are
+refused. Unknown keys are not ignored: adding a guarantee such as a signature
+requires a format bump, so an older board cannot silently consume the new
+manifest while skipping that guarantee.
+
+** Version policy
+
+The durable comparison value is =installed_version= in boot-state format 3.
+It is the version claimed by the last committed manifest, not proof about the
+currently running image.
+
+| Candidate | Without force | With force |
+|-----------+---------------+------------|
+| newer than installed | install | install |
+| older than installed | refuse | install |
+| equal to installed | candidate for skip | candidate for skip |
+
+Force changes only the downgrade decision. It cannot admit malformed manifests
+or disable length or hash checks. *No shipped path passes force:* the control
+channel and the start-up probe both call the pipeline without it, so on this
+board the right-hand column is exercised by the policy probe and the host tests
+only.
+
+What "candidate for skip" leads to is decided by hashing the installed slot,
+and the same check also runs for a newer version whenever the record points at
+golden (that is how an install interrupted between its last two steps is
+completed without a download). An older version is refused before either:
+
+| Installed bytes | Record | Result |
+|-----------------+--------+--------|
+| match the manifest digest | points at the application with this version | skipped, nothing written |
+| match the manifest digest | anything else | the record alone is committed, no download |
+| differ | any | full install |
+
+An equal version whose slot does not match is therefore reinstalled, which
+costs a flash wear cycle.
+
+** Pre-write image verification
+
+The image is consumed as ordered TFTP blocks by a streaming SHA-256 context. A
+block is hashed once, at its TFTP offset; duplicate DATA packets are acknowledged
+but never delivered to the hash sink twice.
+
+The declared length is both the TFTP sink ceiling and the exact required final
+count. More data is refused before it crosses the ceiling, and fewer bytes are
+reported as a short image. Only an exact count is finalized and compared with
+the 32 manifest digest bytes.
+
+No force parameter exists on this path. The verifier has no flash dependency and
+cannot issue an erase or program operation. A successful result is the earliest
+point at which a later pipeline stage may write the non-bootable staging device.
+That second fetch is still untrusted and must be hashed again after staging, so
+a server changing the file between requests cannot reach the EPCQ application
+slot. On the install path the EPCQ remains untouched until staging read-back is
+verified. (The record-only commit above writes the boot-state sector without a
+download; it commits to bytes that were just hashed in place.)
+
+An equal version is not enough by itself to skip. The pipeline must first prove
+that the installed slot bytes match the manifest digest. This keeps a stale
+record from blessing a complete but disagreeing slot (case F11 of
+[[file:fault_campaign.org][the fault campaign]]).
+
+** Evidence
+
+On 2026-08-19 the Nios V fetched the published 117-byte manifest, parsed length
+=4297288=, version =0x00020001= and digest endpoints =4c...92=. The same
+published candidate was evaluated against installed =0x00020002= and refused,
+then accepted with force; against installed =0x00020001= it was classified as
+identical. No flash write occurred in the probe.
+
+Host tests exercise canonical, CRLF, reordered, malformed, missing, duplicate,
+unknown and future-format inputs plus all version-policy branches. All 24 pass.
+
+The equal-version rule was observed rather than argued on 2026-08-19. With
+=0x00020002= installed and committed, the same published version was offered
+again. The board printed =hashing installed EPCQ slot=, read the installed
+image (the manifest's length, from the start of the application page) back
+through ASMI, reversed each byte to logical order, matched the manifest digest,
+and only then reported =digest and record match; skipped=. A skip therefore
+costs a hash of the whole installed image, which is the price of never trusting
+a version number about bytes.

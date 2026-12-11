@@ -1,0 +1,138 @@
+#+TITLE: LiteEth MAC — generated core
+#+OPTIONS: toc:2 num:nil
+
+The Ethernet MAC for this project, generated once from [[https://github.com/enjoy-digital/liteeth][LiteEth]] and committed here
+as Verilog. Nothing in the build regenerates it: =make= stays free of Python,
+and regeneration is a deliberate act with the recipe below.
+
+Triple-Speed Ethernet is not an option — it is licensed IP that runs only in
+evaluation mode on this Quartus edition, producing a time-limited bitstream that
+cannot be written to configuration flash. See the project README.
+
+* What was generated
+
+MAC only. LiteEth can also emit a hardware UDP/ICMP stack (=core: udp=); that
+was deliberately not taken, because it would replace lwIP and with it
+=tftp_client.c=, =control.c= and every fault case in the campaign that
+targets the software stack.
+
+| Property      | Value                                     |
+|---------------+-------------------------------------------|
+| Bus           | AXI-Lite slave, 32-bit                    |
+| PHY           | MII, with MDIO/MDC management and =rst_n= |
+| SRAM byte order | little-endian for the Nios V/m         |
+| Interrupt     | one level output                          |
+| Bus mastering | *none* — see below                        |
+
+*The core never masters the bus.* Packets live in SRAM slots inside the core and
+the processor copies them in and out over AXI-Lite. There is no DMA engine, no
+descriptor ring and no coherency question — which is the main reason this was
+chosen over a descriptor-DMA MAC that would have needed a hand-written master
+bridge onto Avalon.
+
+Slot registers are =ethmac_sram_writer_*= for receive and =ethmac_sram_reader_*=
+for transmit; =ethphy_mdio_w= / =ethphy_mdio_r= are a bit-banged MDIO pair. Full
+map in =csr.csv= and =csr.h=.
+
+* Files
+
+| File                          | What                                                              |
+|-------------------------------+-------------------------------------------------------------------|
+| =liteeth_mac.v=               | the generated core — do not edit                                  |
+| =liteeth_mac.sdc=             | generated constraints: 40 ns MII clocks, cross-domain false paths |
+| =liteeth_mac.sdc.sha256=      | digest of the above; the updater build compares it, see below     |
+| =csr.h=, =csr.csv=            | register map, for the driver                                      |
+| =liteeth_mac.yml=             | the generator config that produced all of the above               |
+| =liteeth-altera-vendor.patch= | see below — the generator has no Intel vendor                     |
+
+* Regenerating
+
+Two things bite, and both are recorded here because neither is discoverable from
+the tool's own errors.
+
+** The generator has no Intel vendor
+
+=liteeth_gen= dispatches on =vendor= and accepts only =lattice= and =xilinx=;
+upstream master is the same. Generating as Xilinx leaks four =FDPE= primitives
+into the Verilog and Quartus refuses them with =Error (12006): instantiates
+undefined entity=. Lattice is worse — =FD1S3BX= plus a =BB= buffer for MDIO.
+
+LiteX itself ships a complete =AlteraPlatform= whose =AsyncResetSynchronizer=
+emits =DFF=, which Quartus knows natively. Only the dispatch is missing, so
+=liteeth-altera-vendor.patch= adds the branch beside the two that exist. It is a
+candidate upstream contribution rather than a workaround.
+
+** Python must be 3.10 or older
+
+On 3.11 and later, LiteX's CSR name extraction fails with =ValueError: Cannot
+extract CSR name from code, need to specify.= — it reads the caller's source
+line by introspection and the newer line attribution breaks it. Proven failing
+on 3.11.16 and 3.14.7, working on 3.10.21.
+
+** Recipe
+
+Run it anywhere with Python 3.10; a container is the least invasive way, and
+none of this belongs in the Quartus image.
+
+#+begin_src sh
+docker run --rm -v "$PWD:/ip" python:3.10-slim bash -c '
+  apt-get update -qq && apt-get install -y -qq patch >/dev/null
+  pip install -q migen==0.9.2 liteeth==2024.12 litex==2024.12
+  G=$(python3 -c "import liteeth,os;print(os.path.dirname(liteeth.__file__))")
+  patch -p2 -d "$G" < /ip/liteeth-altera-vendor.patch
+  cd /ip && liteeth_gen --no-compile --output-dir=/tmp/out --name=liteeth_mac liteeth_mac.yml
+  sed -i "s/[[:space:]]*$//" /tmp/out/gateware/liteeth_mac.v
+  cp /tmp/out/gateware/liteeth_mac.v /tmp/out/gateware/liteeth_mac.sdc /ip/
+  cp /tmp/out/csr.csv /tmp/out/software/include/generated/csr.h /ip/
+'
+#+end_src
+
+After regenerating, the updater build stops at =sdc-drift-check= until the
+generated constraints have been carried by hand into
+=updater/constraints/timing.sdc= and the digest re-recorded:
+
+#+begin_src sh
+# in updater/, because the check reads the recorded path from there
+sha256sum ../ip/liteeth/liteeth_mac.sdc > ../ip/liteeth/liteeth_mac.sdc.sha256
+#+end_src
+
+* Dependencies
+
+| Item                          | Version | Notes                               |
+|-------------------------------+---------+-------------------------------------|
+| liteeth                       | 2024.12 | PyPI                                |
+| litex                         | 2024.12 | PyPI                                |
+| migen                         |   0.9.2 | PyPI                                |
+| Python                        | 3.10.21 | 3.11+ does not work — see above     |
+| =liteeth-altera-vendor.patch= |       — | applies to liteeth 2024.12 =gen.py= |
+
+* Proven
+
+The recipe above was replayed from a clean container and reproduced this exact
+=liteeth_mac.v=: the two files differ only in the two generated timestamp lines.
+So the committed Verilog is not a one-off artefact of one machine.
+
+Synthesised standalone as its own top level for =10CL055YU484C8G= on Quartus
+Prime Lite 22.1std.0.915: 0 errors, 1,544 logic elements, 722 registers, 76,032
+memory bits.
+
+The core is also integrated into =updater/= as a Platform Designer AXI-Lite
+component. At the time of that integration, with 128 KiB of program/data RAM,
+the complete updater fitted at 9,168 logic elements, 4,757 registers and
+1,131,600 memory bits, and static timing passed at every reported corner with
+8.567 ns worst setup slack, 0.104 ns worst hold slack and no unconstrained
+paths. The assembler produced a =.sof= with no Nios V licensing warnings. The
+RAM has since grown to 192 KiB; the figures of the finished design are in the
+[[file:../../README.org][top-level README]], under "Last recorded build".
+
+MDIO identifies the fitted KSZ8081 as =0x0022:0x1560= and restarts
+auto-negotiation through these CSRs. Its reset-time NAND-tree strap is defeated
+again in software: the sampled operation-mode register was =0x0021=, which left
+MDIO and copper link working but stopped normal MII traffic. Clearing NAND-tree
+mode and selecting MII produces =0x0001= and restores both packet directions.
+
+The Nios V now runs lwIP 2.1.3 through the polling SRAM-slot driver. From a cold
+FPGA configuration it answered ARP as =02:00:00:00:00:50= at
+=192.168.1.50=, echoed a 24-byte UDP datagram on port 5001 in 59 ms, and
+reported repeated =etharp_tmr()= calls. The GHDL testbench of the ASMI wrapper
+still passed after the integration.

@@ -1,0 +1,12 @@
+# LiteEth MAC-only, AXI-Lite CSR/SRAM interface, MII PHY.
+# vendor is xilinx only because the generator accepts no Intel platform; the
+# probe is whether that leaks vendor primitives into the emitted Verilog.
+vendor: altera
+device: ""
+toolchain: quartus
+clk_freq: 25e6
+core: axi-lite
+phy: LiteEthPHYMII
+endianness: little
+mac_address: 0x10e2d5000000
+ip_address: 192.168.1.50

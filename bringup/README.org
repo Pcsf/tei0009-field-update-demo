@@ -1,0 +1,62 @@
+#+TITLE: bringup — first processor, first software
+#+OPTIONS: toc:nil num:nil
+
+* Purpose
+
+The next step after [[file:../bringup-rtl/README.org][=bringup-rtl=]]: prove that a soft processor is instantiated,
+configured, clocked and running compiled code on this board, and that its
+console reaches the host. It answers "does software run here", and nothing more.
+
+* Features
+
+- A minimal Platform Designer system with a *Nios II* core, on-chip memory, a
+  JTAG UART and a PIO driving the LEDs. The program blinks an LED and prints.
+- The system reset is generated on-chip rather than taken from the board's
+  =RST_GPIO= pin, because a held external reset is indistinguishable from a dead
+  processor at the LEDs.
+- =led[12]= is driven by the RTL, not by the processor. It is the control: it
+  blinks whenever the clock runs and the bitstream loaded, so a still processor
+  LED can only mean the software.
+
+* How to read it
+
+| What you see | What it means |
+|---+---|
+| =led[12]= blinking and a processor LED blinking | the core is running your code |
+| =led[12]= blinking, processor LEDs still | configuration is fine; the software or the core is not |
+| Nothing at all | fall back to =bringup-rtl= before looking any further |
+
+* Limitations
+
+- *The program is baked into the FPGA image* (=NIOS_MEM_INIT=), so every
+  software change needs a full bitstream rebuild. Quartus ships no plugin for
+  the Arrow USB Blaster fitted to the TEI0009; a JTAG download needs the Arrow
+  USB Programmer library listed in the top-level README. =updater/= downloads
+  its software that way (=niosv-download=); this design does not.
+- On-chip memory only; no external memory, no network, no flash access.
+- Nios II EDS is version-bound. Quartus 22.1std is one of the last releases
+  carrying it — do not assume a newer Quartus will.
+
+* Using it
+
+Software changes go through the whole flow, because of the mem-init arrangement
+above:
+
+#+begin_src sh
+make nios-bsp       # generate the BSP
+make nios-apps      # compile blink
+make sta            # rebuild the bitstream with the program baked in
+make program        # configure the FPGA over JTAG
+nios2-terminal      # the console
+#+end_src
+
+=make sta= alone does all of the above except the last two — the framework
+rebuilds the BSP and application as prerequisites of the memory-init file.
+
+To leave it on the board across a power cycle — note this replaces the
+field-update demo's factory image:
+
+#+begin_src sh
+make cfgmem
+make flash
+#+end_src

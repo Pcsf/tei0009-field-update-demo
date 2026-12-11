@@ -1,0 +1,55 @@
+#+TITLE: bringup-rtl — the first thing to run on a new board
+#+OPTIONS: toc:nil num:nil
+
+* Purpose
+
+Prove the board is alive with nothing in the way: no processor, no reset input,
+no memory. If this does not blink, nothing further in this repository will, and
+the fault is in the clock, the pins, the configuration, or the board.
+
+It is the design to reach for when a more complicated one has stopped working
+and you need to know whether the board is still the problem.
+
+* Features
+
+- Pure RTL, one counter off the 25 MHz oscillator. No soft core, no Platform
+  Designer system, no BSP, so it builds in well under a minute.
+- Drives all thirteen LEDs in three groups, chosen so the result is readable
+  whatever polarity the LEDs are wired in:
+
+  | LEDs | Behaviour |
+  |---+---|
+  | =led[3:0]= | driven high, always |
+  | =led[7:4]= | driven low, always |
+  | =led[12:8]= | toggled from the counter |
+
+* How to read it
+
+| What you see | What it means |
+|---+---|
+| One static group lit, the top group blinking | clock, pins and configuration are all good |
+| A static group lit, nothing blinking | the pins are fine; the clock is not |
+| Nothing lit at all | the fault is upstream of this design — power, configuration, or the cable |
+
+* Limitations
+
+- Says nothing about the processor, the configuration device, the Ethernet PHY
+  or the staging flash. It is a liveness test, not a functional one.
+- No reset input by design: a held external reset looks exactly like a dead
+  design at the LEDs, and this design must not be able to fail that way.
+
+* Using it
+
+All commands run in the Quartus container; see the =altera-dev-env= notes for
+the launcher. The project directory is the working directory.
+
+#+begin_src sh
+make sta        # synthesise, fit, assemble and time — produces the .sof
+make program    # configure the FPGA over JTAG (volatile, gone at power-off)
+make clean
+#+end_src
+
+This design is not set up to be written to the configuration device:
+=project.mk= names no =FLASH_DEVICE=, so =make cfgmem= and =make flash= stop
+with an error that says so. Use [[file:../bringup/README.org][=bringup/=]] for that, which declares the
+EPCQ16.

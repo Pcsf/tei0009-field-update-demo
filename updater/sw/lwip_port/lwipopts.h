@@ -1,0 +1,51 @@
+#ifndef TEI0009_LWIPOPTS_H
+#define TEI0009_LWIPOPTS_H
+
+/* Bare-metal, polling-only stack. The updater needs ARP, IPv4 and UDP; every
+   stream, socket, DHCP and operating-system facility is deliberately absent. */
+#define NO_SYS                          1
+#define SYS_LIGHTWEIGHT_PROT            0
+#define LWIP_TIMERS                     0
+
+#define MEM_ALIGNMENT                   4
+#define MEM_SIZE                        (12 * 1024)
+#define MEMP_NUM_PBUF                   8
+#define MEMP_NUM_UDP_PCB                4
+#define PBUF_POOL_SIZE                  8
+#define PBUF_POOL_BUFSIZE               1536
+
+#define LWIP_IPV4                       1
+#define LWIP_IPV6                       0
+#define LWIP_ETHERNET                   1
+#define LWIP_ARP                        1
+#define ETHARP_TABLE_SIZE               4
+#define ETHARP_SUPPORT_STATIC_ENTRIES   0
+#define LWIP_ICMP                       1
+#define LWIP_RAW                        0
+#define LWIP_UDP                        1
+#define LWIP_TCP                        0
+#define LWIP_DHCP                       0
+#define LWIP_AUTOIP                     0
+#define LWIP_DNS                        0
+#define LWIP_IGMP                       0
+
+#define LWIP_NETCONN                    0
+#define LWIP_SOCKET                     0
+#define LWIP_HAVE_LOOPIF                0
+#define LWIP_SINGLE_NETIF               1
+#define LWIP_NETIF_HOSTNAME             0
+#define LWIP_NETIF_STATUS_CALLBACK      0
+#define LWIP_NETIF_LINK_CALLBACK        0
+#define LWIP_NETIF_EXT_STATUS_CALLBACK  0
+
+#define IP_REASSEMBLY                   0
+#define IP_FRAG                         0
+#define LWIP_STATS                      0
+#define LWIP_DEBUG                      0
+
+#define CHECKSUM_GEN_IP                 1
+#define CHECKSUM_GEN_UDP                1
+#define CHECKSUM_CHECK_IP               1
+#define CHECKSUM_CHECK_UDP              1
+
+#endif

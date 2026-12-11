@@ -1,0 +1,300 @@
+#+TITLE: Control channel — the operator interface over UDP
+#+OPTIONS: toc:2 num:nil
+
+* Control Channel — ICD (Interface Control Document)
+
+*Module:* UDP command channel for the Nios V field updater on Trenz TEI0009-02
+*Runs in:* both roles (see [[file:icd_flash_map.org][=icd_flash_map.org=]] § *The map*)
+*Companions:* [[file:icd_flash_map.org][=icd_flash_map.org=]] — what =UPDATE= writes and where ·
+[[file:icd_manifest.org][=icd_manifest.org=]] — what =UPDATE= will and will not install
+
+---
+
+** Why this exists
+
+The board has a JTAG UART and an Ethernet port. The JTAG UART needs a host
+attached to a cable; in the field there is no cable. A board whose only trigger
+is a console keystroke is a board with no trigger.
+
+What is offered is capabilities, not a polling policy: *read the state, command
+an install, command a switch, command a return to recovery*. Nothing here
+happens on its own.
+
+*** Does the system need it?
+
+Yes, and not for comfort. Without it, a board that has just installed an
+application image cannot be queried, corrected or re-updated except by carrying
+a JTAG cable to it — which is the trip this design exists to avoid.
+
+---
+
+** Physical boundary
+
+| Interface | Detail |
+|---+---|
+| Transport | UDP over IPv4, LiteEth MAC / KSZ8081 PHY, the same interface the TFTP client uses |
+| Board address | =192.168.1.50/24=, gateway =192.168.1.1=, MAC =02:00:00:00:00:50=; all static, compiled in |
+| Control port | *UDP 6100*, fixed, compiled in; bound once the PHY reports link |
+| Echo port | UDP 5001 returns any datagram to its sender, in both roles; a bring-up aid that stayed in the build |
+| Update server | TFTP at =192.168.1.215=, UDP 69, compiled in; =UPDATE= fetches =update.sha= and then =update.bin= from it |
+| Reply address | the source address and source port of the request — never a configured destination |
+| Console | JTAG UART, and only when diagnostics are compiled in; never required |
+
+The port is arbitrary but fixed, and it is a compile-time constant rather than a
+setting. A configurable port would be an operand, and § *Verbs only* forbids
+operands.
+
+---
+
+** Wire format
+
+*Request.* One datagram, one line, plain ASCII:
+
+#+begin_src text
+VERB [CR] [LF]
+#+end_src
+
+- Case-insensitive. =status=, =STATUS= and =Status= are the same verb.
+- Leading spaces and tabs are skipped; trailing =CR=, =LF=, =NUL=, spaces and
+  tabs are ignored.
+- Maximum accepted payload is *64 bytes*. Anything longer is dropped in silence
+  — no reply, no state change.
+- *Anything else after the verb is an error*, not an argument.
+
+*Response.* One datagram, one line, plain ASCII, terminated =\n=, under 256
+bytes, sent to the source address and port of the request:
+
+#+begin_src text
+OK <VERB> [key=value ...]
+ERR <VERB|-> <reason>
+#+end_src
+
+One request produces at most one response, except =UPDATE=, which produces two:
+an immediate =OK UPDATE started=, then a result line minutes later. A single
+reply minutes after the request is indistinguishable, from the operator's side,
+from a board that ignored it.
+
+ASCII over UDP rather than anything structured, because the properties that
+matter are *drivable with =nc=* and *readable in a capture*.
+
+*** Verbs only, never operands
+
+A known verb followed by a space or tab and then more text is rejected with
+=ERR <verb> no arguments accepted=, the verb spelled as the sender wrote it.
+Anything else that is not exactly a verb -- extra bytes glued to the verb, a
+second line, control characters -- is =ERR - unknown verb=. No handler reads an address, a port, a
+filename or a length from the packet, and there is no code path by which a
+packet can influence *where* an image comes from. That is the whole security
+argument for opening a control port at all.
+
+*This target carries no =FORCE= operand.* The reference design admits one
+operand, =UPDATE FORCE=, to install a manifest older than the recorded version.
+It is not carried over here: the rule is that verbs take no operands, and one
+exception is how the rule stops being enforceable. The consequence is stated
+rather than hidden — *a downgrade cannot be commanded over this interface*. A
+board that must go backwards is served by publishing a manifest with a higher
+version, or over JTAG.
+
+---
+
+** Verbs — and the physical consequence of each
+
+Never document what a verb is called without documenting what touching it does.
+
+*** =STATUS=
+
+| | |
+|---+---|
+| *Effect* | Reads the boot-state record from the configuration device and the remote-update mode register from the fabric. |
+| *Side effects* | One configuration-device read. *No write, no erase.* Safe at any rate. |
+| *Reply* | =OK STATUS role=RECOVERY slot=GOLDEN reason=OPERATOR attempts=0 installed=0x00020003 mode=000000 state=valid wdt_kick=0 cfg_erase=0 cfg_write=0 stg_erase=0 stg_write=0 refused=0= |
+| *Roles* | both |
+
+=reason== is what makes an operator-commanded return to recovery
+distinguishable from an application image that failed to come back. A reason the
+record carries but no interface reports is a field that cannot be verified.
+
+| Field | Values |
+|---+---|
+| =role= | =RECOVERY= or =APPLICATION=, from the hardware mode register |
+| =slot= | =GOLDEN= or =APPLICATION=, what the record asks for |
+| =reason= | =NONE=, =ATTEMPTS= or =OPERATOR= |
+| =attempts= | handovers begun without a success |
+| =installed= | version of the last committed manifest |
+| =mode= | the raw mode register, six hex digits |
+| =state= | =valid=, or free text with spaces: =no record has ever been written=, =record is damaged=, =record is in a previous format=, =record was written by a newer format=, =record could not be read= |
+| =wdt_kick= | watchdog resets since start; advances only in the application role |
+| =cfg_erase=, =cfg_write= | configuration-device erase and write attempts since start |
+| =stg_erase=, =stg_write= | staging-device erase and program attempts since start |
+| =refused= | 1 when the write guard has refused something since it was last cleared |
+
+When =state= is not =valid=, the record fields are the defaults (=slot=GOLDEN
+reason=NONE attempts=0 installed=0x00000000=), not what is in flash.
+
+The four counters are monotonic since start — configuration-device erases and
+writes, staging-device erases and programs — and =refused== is the window
+guard's flag, which stays set until software clears it (the pipeline clears it
+when it begins to erase the application page). They are here so that a claim about what a hostile client
+did *not* do is an observation rather than an argument: send the traffic, read
+the counters, compare.
+
+=state== distinguishes a record that was read from one that was defaulted, so a
+board whose record is erased or corrupt says so rather than reporting a clean
+zero that looks identical to a factory-fresh part. =mode== is read from the
+fabric and is therefore also live proof that the running image configured the
+fabric at all.
+
+*** =UPDATE=
+
+| | |
+|---+---|
+| *Effect* | Runs the pipeline in [[file:icd_flash_map.org][=icd_flash_map.org=]] § *The ordering*. Does *not* reconfigure — switching stays a separate, deliberate act. |
+| *Side effects* | *Erases and programs the staging device and the application page.* Aims the record at golden before the first application erase and commits it after read-back. Takes minutes. |
+| *Reply* | =OK UPDATE started= immediately, then =OK UPDATE <result>= or =ERR UPDATE <result>=; the result texts are listed below |
+| *Roles* | recovery only — =ERR UPDATE not available in the application role= |
+
+=UPDATE= succeeding does not reconfigure. The board keeps running recovery until
+somebody sends =SWITCH= or the board restarts: a successful install commits
+=slot=APPLICATION= to the record, so the next start, a power cycle included,
+hands over to the new image.
+
+=OK UPDATE started= means the request is queued; the main loop picks it up on
+its next pass. The second reply is one of:
+
+| Second reply | Meaning |
+|---+---|
+| =OK UPDATE installed and committed= | the new image is in the application page and the record points at it |
+| =OK UPDATE already installed and verified= | same version, and the installed bytes match the manifest; nothing written |
+| =ERR UPDATE manifest could not be retrieved= | =update.sha= could not be fetched or parsed; nothing written |
+| =ERR UPDATE invalid image length or argument= | the manifest length is zero or above =0xF0000= (983,040) bytes |
+| =ERR UPDATE version or boot-state policy refused= | downgrade, or the boot-state record is not usable |
+| =ERR UPDATE pre-write network verification failed= | hash or length of the downloaded image did not match; nothing written |
+| =ERR UPDATE staging transfer failed=, =staging read-back verification failed= | the second download or its read-back failed; the configuration device is untouched |
+| =ERR UPDATE staging flash operation failed= | the staging device failed. Normally before the configuration device is touched; if it fails while being read back during the install, the application page is already erased and the record points at golden |
+| =ERR UPDATE pipeline ordering tripwire fired= | the configuration device was touched before staging verified |
+| =ERR UPDATE slot invalidation failed= | the record could not be aimed at golden; the application page is untouched |
+| =ERR UPDATE EPCQ application erase failed=, =EPCQ application program failed=, =EPCQ read-back verification failed= | the install failed after the record was aimed at golden; the board stays on recovery |
+| =ERR UPDATE verified slot commit failed= | the image is installed and verified but the record was not written |
+
+An =UPDATE= that is refused at once (wrong role, or one already running) gets
+only the one refusal line, no second reply.
+
+The pipeline is *not* run inside the receive callback. The verb records that an
+install was asked for, with the address to answer, and the main loop runs it.
+A multi-minute operation inside a protocol callback would starve the stack that
+the operation itself depends on.
+
+*** =SWITCH=
+
+| | |
+|---+---|
+| *Effect* | Writes =slot=APPLICATION, attempts=0, reason=NONE=, replies, then reconfigures into the application page. |
+| *Side effects* | *One boot-state erase and write. Reconfigures the device.* Does not return. |
+| *Reply* | =OK SWITCH reconfiguring into the application image= — sent *before* the reconfiguration |
+| *Refused when* | the record is not valid or =installed_version == 0= -> =ERR SWITCH no application image installed= |
+| *Fails with* | =ERR - boot state write failed= when the record could not be written; no reconfiguration |
+| *Roles* | recovery only — =ERR SWITCH already running the application image= |
+
+*** =GOLDEN=
+
+| | |
+|---+---|
+| *Effect* | Writes =slot=GOLDEN, attempts=0, reason=OPERATOR=, replies, then reconfigures into the factory page. |
+| *Side effects* | *One boot-state erase and write. Reconfigures the device.* Does not return. |
+| *Reply* | =OK GOLDEN reconfiguring into the recovery image= — sent *before* the reconfiguration |
+| *Fails with* | =ERR - boot state write failed= when the record could not be written; no reconfiguration |
+| *Roles* | both. This is the verb that matters most from the application role. |
+
+**** Why the pair is reversible, and why it says who did it
+
+The arbiter here reads an explicit =slot= field, so the two verbs are exact
+inverses on one field and neither destroys the installed image:
+
+| Verb | writes | arbiter then | reversible by |
+|---+---+---+---|
+| =SWITCH= | =slot=APPLICATION, attempts=0= | hands over to the application page | =GOLDEN= |
+| =GOLDEN= | =slot=GOLDEN, reason=OPERATOR= | runs recovery and says why | =SWITCH= |
+
+=installed_version= of a valid record is untouched by both. The image is still
+there and still verified; the record now says which one to run. The one
+exception is =GOLDEN= against a record that could not be read: it writes a fresh
+record, and that record carries =installed_version= zero.
+
+*This diverges from the reference design deliberately.* There, golden was
+selected by pushing the attempt counter to its maximum, because that record had
+no slot field — which made an operator's command and three failed boots
+indistinguishable afterwards. This record has both a =slot= and a =reason=, so
+spending them is not inventing a second source of truth, it is using the fields
+for what they are named. =BOOT_REASON_OPERATOR= exists so that a board running
+recovery can answer *why* with something truthful: an operator asked, rather
+than the application image failed to come back.
+
+---
+
+** Role gating
+
+| Verb | recovery role | application role |
+|---+---+---|
+| =STATUS= | yes | yes |
+| =UPDATE= | yes | =ERR UPDATE not available in the application role= |
+| =SWITCH= | yes | =ERR SWITCH already running the application image= |
+| =GOLDEN= | yes | yes |
+
+The role is asked as "am I the application image", never as "am I not golden",
+through the single decision site the arbiter owns.
+
+---
+
+** Bad weather
+
+| Input | Behaviour |
+|---+---|
+| Payload over 64 bytes | dropped in silence |
+| Empty payload | =ERR - empty request= |
+| Unknown verb | =ERR - unknown verb= — the verb text is never echoed back |
+| Known verb, then space or tab, then more text | =ERR <verb> no arguments accepted= |
+| Extra bytes glued to a verb (=STATUSX=), or a second line | =ERR - unknown verb= |
+| =UPDATE= while an install is already pending or running | =ERR UPDATE already running= |
+| =SWITCH= during an install | =ERR SWITCH an install is running= |
+| =STATUS= or =GOLDEN= during an install | answered normally |
+
+An unknown verb is not echoed because echoing attacker-supplied bytes into a
+reply is a way to make this interface a reflector for someone else's traffic.
+
+The pipeline services the network stack while it runs, so verbs *do* arrive
+mid-install and the states have to be distinguished rather than collapsed into
+one flag. =SWITCH= is refused during an install because it would aim the record
+at a page that is being erased at that moment. =GOLDEN= is not refused: the
+record already points at golden for the whole write phase, so the verb agrees
+with where the pipeline has already aimed it, and taking away the operator's
+escape hatch during the longest operation the board performs would be the wrong
+trade. A =GOLDEN= sent mid-install reconfigures the device at once, which ends
+the install where it stands; the record already points at golden, so the board
+comes back in recovery and the install has to be started again.
+
+---
+
+** Security posture
+
+The channel is unauthenticated by decision, not by omission. What this design
+verifies is *firmware integrity and version* — not who is asking. No packet
+names a server, a file, a length or an address, so the interface cannot be
+talked into fetching something else; and what it can install is bounded by a
+SHA-256 the image must match and a version policy that refuses a downgrade.
+
+The reachable outcomes are therefore, in full:
+
+- an install of the image the operator already published, hash-checked before
+  and after it is written;
+- a reconfiguration into an image already on the device and already verified;
+- *a boot-state commit* — a repeated =UPDATE= against a record that is stale
+  relative to a slot which already verifies will take the commit-only path and
+  move =slot= from golden to application. This is a durable change to which
+  image boots, it costs one boot-state sector erase each time, and it is
+  accepted: the bytes it commits to are the ones the pipeline verified, and the
+  version policy governs what may ever replace them.
+
+Nothing here can write the configuration device outside the application page
+and the boot-state sector, and nothing can disable a hash check -- those guarantees live below this interface and are not reachable
+from it. An interface that could be talked out of verifying an image would be a
+different and much worse thing than one anybody may talk to.

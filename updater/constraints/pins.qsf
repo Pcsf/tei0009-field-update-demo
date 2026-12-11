@@ -1,0 +1,69 @@
+# The reference oscillator. Taken from the vendor RefKit demo's own settings,
+# which is better evidence than a reading of the schematic.
+set_location_assignment PIN_AA12 -to clk
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to clk
+
+# Active-high user LEDs. D16 (LED_PB4) is written by the Nios V PIO and D17
+# (LED_PB5) by the top-level RTL counter. Explicitly driving every LED prevents
+# tri-stated pins and their weak pull-ups from lighting unused LEDs dimly.
+set_location_assignment PIN_AB10 -to led[0]
+set_location_assignment PIN_AA10 -to led[1]
+set_location_assignment PIN_AA9  -to led[2]
+set_location_assignment PIN_Y10  -to led[3]
+set_location_assignment PIN_W10  -to led[4]
+set_location_assignment PIN_U9   -to led[5]
+set_location_assignment PIN_U8   -to led[6]
+set_location_assignment PIN_U7   -to led[7]
+set_location_assignment PIN_C18  -to led[8]
+set_location_assignment PIN_D19  -to led[9]
+set_location_assignment PIN_C19  -to led[10]
+set_location_assignment PIN_C17  -to led[11]
+set_location_assignment PIN_D18  -to led[12]
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to led[*]
+
+# Non-bootable IS25LP128F staging flash, standard SPI mode.
+set_location_assignment PIN_F15 -to f_cs
+set_location_assignment PIN_F16 -to f_clk
+set_location_assignment PIN_G16 -to f_io0
+set_location_assignment PIN_D15 -to f_io1
+set_location_assignment PIN_E16 -to f_io2
+set_location_assignment PIN_E15 -to f_io3
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL" -to f_*
+
+# Ethernet PHY 1 (KSZ8081), copied from the vendor RefKit assignment set.
+# Receive-side signals are inout because they carry reset-time PHY straps before
+# becoming MII outputs.  The VHDL wrapper releases them when reset deasserts.
+set_location_assignment PIN_V22  -to eth_rx_clk
+set_location_assignment PIN_U21  -to eth_tx_clk
+set_location_assignment PIN_T19  -to eth_col
+set_location_assignment PIN_R20  -to eth_crs
+set_location_assignment PIN_AA22 -to eth_mdc
+set_location_assignment PIN_AA21 -to eth_mdio
+set_location_assignment PIN_R19  -to eth_rst_n
+set_location_assignment PIN_W22  -to eth_rx_data[0]
+set_location_assignment PIN_W20  -to eth_rx_data[1]
+set_location_assignment PIN_Y21  -to eth_rx_data[2]
+set_location_assignment PIN_Y22  -to eth_rx_data[3]
+set_location_assignment PIN_W21  -to eth_rx_dv
+set_location_assignment PIN_V21  -to eth_rx_er
+set_location_assignment PIN_T17  -to eth_tx_data[0]
+set_location_assignment PIN_U20  -to eth_tx_data[1]
+set_location_assignment PIN_U19  -to eth_tx_data[2]
+set_location_assignment PIN_T20  -to eth_tx_data[3]
+set_location_assignment PIN_T18  -to eth_tx_en
+set_location_assignment PIN_U22  -to eth_intr_n
+
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to eth_*
+
+# Hold margin is thin at the fast corner. The fitter is asked to insert delay
+# rather than leave hold to placement luck, and it does real work here: 109.8 ns
+# of padding across the clk-to-clk transfers. It could not reach the MAC reset
+# path below, which needed its own assignment.
+set_global_assignment -name OPTIMIZE_HOLD_TIMING "ALL PATHS"
+
+# The MAC's power-on reset launches from the primary clock network into
+# registers clocked from a second one, 1.018 ns further away, which left hold
+# 61 ps short at the fast corner. Putting this high-fanout reset on a global
+# network adds delay to the data side and equalises its arrival at every load.
+# Hold closes at all three corners; setup pays about 1.8 ns and has it to spare.
+set_instance_assignment -name GLOBAL_SIGNAL "GLOBAL CLOCK" -to "updater_sys:u_sys|liteeth_mac_wrapper:liteeth|liteeth_mac:u_mac|maccore_int_rst"

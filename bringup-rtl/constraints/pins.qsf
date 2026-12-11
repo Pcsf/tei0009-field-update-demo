@@ -1,0 +1,20 @@
+# CLK25M and the user LEDs, per the schematic net names for TEI0009-02.
+set_location_assignment PIN_AA12 -to clk
+set_location_assignment PIN_AB10 -to led[0]
+set_location_assignment PIN_AA10 -to led[1]
+set_location_assignment PIN_AA9  -to led[2]
+set_location_assignment PIN_Y10  -to led[3]
+set_location_assignment PIN_W10  -to led[4]
+set_location_assignment PIN_U9   -to led[5]
+set_location_assignment PIN_U8   -to led[6]
+set_location_assignment PIN_U7   -to led[7]
+set_location_assignment PIN_C18  -to led[8]
+set_location_assignment PIN_D19  -to led[9]
+set_location_assignment PIN_C19  -to led[10]
+set_location_assignment PIN_C17  -to led[11]
+set_location_assignment PIN_D18  -to led[12]
+
+set_instance_assignment -name IO_STANDARD "3.3-V LVCMOS" -to clk
+set_instance_assignment -name IO_STANDARD "3.3-V LVTTL"  -to led
+
+set_global_assignment -name RESERVE_ALL_UNUSED_PINS "AS INPUT TRI-STATED"

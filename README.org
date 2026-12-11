@@ -1,0 +1,518 @@
+#+TITLE: TEI0009 Field-Update Demo
+#+OPTIONS: toc:2 num:nil
+
+A reference design that updates the FPGA image of a Trenz TEI0009-02 (Intel
+Cyclone 10 LP) over Ethernet, and that cannot be left unbootable by a pulled
+cable, a power cut or a bad image.
+
+It is the Altera counterpart of the
+[[https://github.com/Pcsf/arty-z7-field-update-demo][Arty Z7 field-update demo]]: the same design ideas (an ordered install, a golden
+image that field code cannot write, a fault campaign run on hardware) on a
+device with no hard processor, so the processor, the boot selection and the
+network stack are built differently.
+
+*Status:* complete. All eleven fault cases of [[file:doc/fault_campaign.org][the fault campaign]] were injected
+and observed on the board, the power cuts included.
+
+* How it works, in simple terms
+
+The board keeps *two* FPGA images in one small flash chip:
+
+- a *factory image* (also called golden or recovery). It is written once at
+  manufacturing and nothing in the field can change it;
+- an *application image*, the one that gets replaced by an update.
+
+Next to them the same chip holds a sixteen-byte *note* (the boot-state record)
+that says which of the two to run.
+
+Both images contain the same small processor and the same updater software.
+What makes one "recovery" and the other "application" is only where in the
+flash it was loaded from, and the hardware tells the software which it is.
+
+A second, larger flash chip is a *scratch pad* for downloads. The FPGA cannot
+boot from it, so whatever state it is left in cannot stop the board starting.
+
+#+begin_example
+       host PC                                 TEI0009 board
+  +----------------+                +--------------------------------------+
+  | TFTP server    |                |  FPGA (Cyclone 10 LP)                |
+  |  update.sha    |    Ethernet    |  +--------+   +-------------------+  |
+  |  update.bin    |<-------------->|  | LiteEth|<->| Nios V/m + lwIP   |  |
+  |                |  UDP 69 (TFTP) |  |  MAC   |   | updater software  |  |
+  | ctl.sh         |  UDP 6100      |  +--------+   +---+----------+----+  |
+  |  STATUS UPDATE |  (control)     |                   |          |       |
+  |  SWITCH GOLDEN |                |        +----------+--+  +----+-----+ |
+  +----------------+                |        | ASMI wrapper|  | SPI      | |
+                                    |        | write guard |  | master   | |
+                                    |        +------+------+  +----+-----+ |
+                                    |  +-------------+ |           |       |
+                                    |  |remote update| |           |       |
+                                    |  |block: picks | |           |       |
+                                    |  |the image    | |           |       |
+                                    |  +-------------+ |           |       |
+                                    +------------------|-----------|-------+
+                                                       |           |
+                                             +---------+---+  +----+--------+
+                                             | EPCQ16 2 MiB|  | IS25LP128F  |
+                                             | boots the   |  | 16 MiB      |
+                                             | FPGA: both  |  | scratch pad |
+                                             | images +note|  | (staging)   |
+                                             +-------------+  +-------------+
+#+end_example
+
+** An update, step by step
+
+The operator publishes two files on a TFTP server: the new image
+(=update.bin=) and a small text file describing it (=update.sha=: its SHA-256,
+its length and a version number). Then one command, =UPDATE=, is sent to the
+board. The board does the rest, in this order:
+
+#+begin_example
+  step                         touches                 if it fails or power is cut here
+  ---------------------------  ----------------------  ---------------------------------
+  1 fetch update.sha, check    nothing                 nothing changed
+    the version is not older
+  2 download update.bin once,  nothing (hash in RAM)   nothing changed
+    hash it, compare
+  3 download again into the    scratch-pad flash       boot flash untouched
+    scratch pad
+  4 read the scratch pad back, scratch-pad flash       boot flash untouched
+    hash it, compare           (read)
+  5 write the note:            note                    board runs factory, as before
+    "run the factory image"
+  6 erase the application      application area        note says factory -> board
+    area and program it from                           starts the factory image;
+    the scratch pad                                    send UPDATE again
+  7 read the application       application area        same as step 6
+    area back, hash, compare   (read)
+  8 write the note: "run the   note                    image is complete; the next
+    application, version N"                            UPDATE finds it and only
+                                                       rewrites the note
+#+end_example
+
+The order is the safety property. The note is pointed at the factory image
+/before/ the application area is erased (step 5), and pointed back only
+/after/ the new image has been read back and matches (step 8). There is no
+moment at which the note points at an image that is half written.
+
+After a successful update the board is still running the factory image. It
+moves to the new one when the operator sends =SWITCH=, or at the next power-on.
+
+** Every start
+
+#+begin_example
+  power-on
+     |
+     v
+  the FPGA loads the image at flash address 0  -> always the factory image
+     |
+     v
+  factory image reads the note
+     |
+     +-- note says "factory" ------------------> stay here, serve the network
+     |
+     +-- note says "application" --> count one attempt in the note,
+                                     arm the watchdog,
+                                     tell the remote update block to load the
+                                     image at 0x100000
+                                         |
+                    +--------------------+---------------------+
+                    |                                          |
+          application image comes up,                application image is bad
+          clears the attempt count,                  or hangs: the device
+          keeps the watchdog quiet                   returns to the factory
+                    |                                image by itself
+                    v                                          |
+               runs the application                 after 3 failed attempts the
+                                                    factory image stops trying
+                                                    and records why
+#+end_example
+
+So the factory image is the first thing that runs after every power-on, and the
+application image only ever runs because the factory image handed over to it.
+The network is never needed to start: with no cable and no server the board
+comes up exactly the same.
+
+** What can go wrong, and what the board does
+
+| Event | Result |
+|-------+--------|
+| No server | the board boots normally; =UPDATE= reports that the manifest could not be retrieved |
+| No cable | the board boots normally; the control port opens when a cable gives it link |
+| Cable pulled during the download | the transfer times out; no flash was written, or only the scratch pad |
+| Wrong or damaged file on the server | hash or length mismatch; nothing written to the boot flash |
+| Older version offered | refused before any flash is touched |
+| Power cut while the application area is being written | the note already says "factory"; the board starts the factory image; repeat the update |
+| Power cut while the note itself is being written | the note is missing or damaged; the board says which, starts the factory image and writes a fresh note |
+| New image does not start, or hangs | the watchdog returns the device to the factory image; three attempts, then it stays there and reports the reason |
+| Someone sends garbage to the control port | ignored or answered with an error; no flash activity |
+| Field software tries to write the factory image | refused in hardware by the write guard |
+| Everything on the boot flash is lost | JTAG rewrites the whole device (=make flash=) |
+
+Each row was made to happen on the board; the record is
+[[file:doc/fault_campaign.org][=doc/fault_campaign.org=]].
+
+* How the configuration flash is partitioned
+
+The EPCQ16 is the only device the FPGA can boot from. It is 2 MiB, erased in
+units of 64 KiB, and this design splits it into three regions:
+
+#+begin_example
+  EPCQ16 configuration device, 2 MiB = 32 erase units of 64 KiB
+
+  address
+  0x000000 +--------------------------------------+ <- the FPGA always starts
+           |  FACTORY PAGE  (golden / recovery)   |    configuring here
+           |  compressed image, 758,735 bytes     |
+           |  in the last recorded build          |    read-only in the field:
+  0x0B93CF |- - - - - - - - - - - - - - - - - - - |    the ASMI wrapper refuses
+           |  unused (erased, 0xFF)               |    every write and erase
+           |                                      |    below 0x100000
+  0x100000 +--------------------------------------+ <- boot address written to
+           |  APPLICATION PAGE  (the update)      |    the remote update block
+           |  compressed image, 758,659 bytes     |
+           |  in the last recorded build          |    erased and programmed by
+  0x1B9383 |- - - - - - - - - - - - - - - - - - - |    the update pipeline only
+           |  unused (erased, 0xFF)               |
+           |  slot capacity: 0xF0000 = 983,040 B  |
+  0x1F0000 +--------------------------------------+
+           |  BOOT-STATE SECTOR, one erase unit   |    written by the arbiter,
+           |  16-byte record at 0x1F0000,         |    the control verbs and
+           |  rest of the unit unused             |    the pipeline's
+  0x1FFFFF +--------------------------------------+    invalidate and commit
+#+end_example
+
+| Region | Range | Size | Who may write it |
+|--------+-------+------+------------------|
+| Factory page | =0x000000..0x0FFFFF= | 1 MiB, 16 units | JTAG only, at manufacturing |
+| Application page | =0x100000..0x1EFFFF= | 960 KiB, 15 units | the update pipeline |
+| Boot-state sector | =0x1F0000..0x1FFFFF= | 64 KiB, 1 unit | arbiter, control verbs, pipeline |
+
+The device has no partition table. The boundaries exist in three places: the
+conversion setup that builds the flash image (=updater/images/two_image.cof=),
+the write guard compiled into the FPGA (it refuses everything below
+=0x100000=), and constants in the software.
+
+Both images must be *compressed* to fit: an uncompressed image for this FPGA is
+1,861,195 bytes, 88% of the device, whatever the design.
+
+The boot-state record, sixteen bytes at =0x1F0000=:
+
+#+begin_example
+  offset  0        4       5      6         7       8                  12
+          +--------+-------+------+---------+-------+------------------+---------+
+          | magic  | format| slot | attempts| reason| installed version| CRC-32  |
+          | number | = 3   | 0/1  | 0..3    | 0/1/2 | from the manifest| of 0..11|
+          +--------+-------+------+---------+-------+------------------+---------+
+            4 B      1 B     1 B    1 B       1 B     4 B                4 B
+   magic:  0x424F4F54 ("BOOT"); multi-byte fields are stored low byte first
+   slot:   0 factory (golden), 1 application
+   reason: 0 none, 1 attempts used up, 2 an operator sent GOLDEN
+#+end_example
+
+The second flash, the IS25LP128F (16 MiB), has no partitions at all: the
+download is written from its address zero and it holds nothing else.
+
+Full detail, with how each fact was measured: [[file:doc/icd_flash_map.org][=doc/icd_flash_map.org=]].
+
+* What is standard and what is custom
+
+"Standard" below means the published protocol or the vendor's own mechanism,
+used as intended. "Custom" is what this project adds or does differently, and
+the reason.
+
+Sources for the standard side: TFTP is from RFC 1350 and RFC 2347, read for
+this document. The network-boot row describes the usual BOOTP/DHCP-plus-TFTP
+arrangement in general terms; no specification was read for it. The vendor
+mechanism is described as this project exercised it on the board (the
+[[file:doc/icd_flash_map.org][flash map]] and the [[file:doc/fault_campaign.org][fault campaign]] record what was measured); Intel's
+handbook chapter on remote system upgrade was not read for this document.
+
+** Compared with a network boot
+
+A classic network boot (BOOTP or DHCP plus TFTP, as PXE does) gets the device's
+address, the server and the file name from the network at every start,
+downloads the image into RAM and runs it. The device depends on the network to
+start at all.
+
+| Aspect | Standard network boot | This design |
+|--------+-----------------------+-------------|
+| When the network is used | at every start | only when an operator asks for an update |
+| Address, server, file name | from DHCP or BOOTP | compiled in: board =192.168.1.50=, server =192.168.1.215=, files =update.sha= and =update.bin=; no DHCP |
+| Where the image goes | RAM, run directly | flash, after verification; the board then boots from flash |
+| What starts without a network | nothing | everything |
+
+*This design is not a network boot.* It uses the network boot's transport,
+TFTP, to carry an update, and nothing else of it. The reason is the fault
+model: a board that needs a server to start has a boot dependency that this
+design is built to avoid.
+
+** TFTP
+
+| Aspect | Standard (RFC 1350) | This design |
+|--------+---------------------+-------------|
+| Operation | read and write requests | read requests only; the board is always the client |
+| Mode | netascii, octet, mail | octet only |
+| Block size | 512 bytes; other sizes only through option negotiation (RFC 2347) | 512 bytes; no option is sent, so nothing is negotiated |
+| Ports | server on UDP 69, a fresh port per transfer | the same |
+| Loss handling | timeout and retransmit | the same: 1 s timeout, 5 retries per block, 30 for the first request |
+| Integrity | none of its own; it rides on UDP | none expected from TFTP; see the manifest |
+| Server | any | any standard server |
+
+The client is the standard protocol with nothing added. What is custom is around
+it: every block goes straight to a hash or to flash instead of a RAM buffer,
+because the image is larger than the processor's memory, and the image is
+fetched *twice* (once to verify it before any flash is touched, once into the
+scratch pad), with the second copy hashed again so that a file changed between
+the two requests cannot reach the boot flash.
+
+** Firmware upgrade on this FPGA family
+
+| Aspect | Vendor mechanism (remote system upgrade on Cyclone 10 LP) | This design |
+|--------+-----------------------------------------------------------+-------------|
+| Two images in the configuration flash | a factory image at the start of the flash and an application image further up | used as is: factory at 0, one application image at =0x100000= |
+| Choosing the image | the remote update IP: a boot address, a watchdog and a reconfiguration trigger | the same IP, driven from the Nios V |
+| Falling back | the device returns to the factory image by itself when the application image is damaged or the watchdog is not served | relied on as is; both seen on the board (fault cases F6 and F7) |
+| Writing the flash from the FPGA | the ASMI parallel IP | the same IP, behind a custom Avalon-MM wrapper |
+| Building the flash image | Convert Programming Files (=.cof=), written over JTAG as a =.jic= | the same tools, in a three-step chain (see below) |
+
+Custom, with the reason for each:
+
+| Custom part | Why |
+|-------------+-----|
+| Avalon-MM wrapper around ASMI with a write guard (=updater/rtl/asmi_avalon.vhd=) | the vendor IP has no bus interface, and one chokepoint in hardware is what makes the factory image unwritable by any software |
+| Boot-state record and the software arbiter (=bootstate.c=, =arbiter.c=) | the vendor mechanism only loads what it is told to; it keeps no memory of which image should run, how often it failed, or why the board is on the factory image |
+| Attempt counter written /before/ the handover | so an image that never comes back costs one attempt instead of an endless loop |
+| Second flash as scratch pad | the download is verified on a device that cannot affect booting |
+| Ordered pipeline with a tripwire (=update_pipeline.c=) | the order is the power-fail safety; the tripwire aborts if the boot flash was touched before the scratch pad verified |
+| Manifest: text file with SHA-256, length, version | TFTP has no integrity check; the version stops a downgrade and lets an interrupted update be recognised |
+| Control channel: four ASCII verbs on UDP 6100, no arguments | a board with no cable still has to be queried and driven; no arguments means a packet cannot say where an image comes from |
+| Flash image built as page-aware POF, then Intel HEX, then raw-data JIC | the direct JIC route puts the factory page at =0x20=, and this board does not start from that |
+| Each image byte bit-reversed on its way through ASMI | the conversion tools emit serial-wire bit order, the ASMI byte interface uses the opposite |
+| LiteEth MAC and lwIP instead of the vendor's Ethernet IP | the vendor MAC (Triple-Speed Ethernet) needs a licence to produce an image that can be written to flash; both replacements are open source. lwIP is unmodified; the LiteEth core is generated as is, after a small patch that teaches its generator the Altera vendor name |
+
+Not included: authentication. The image is checked for integrity and version,
+not for who made it, and the control port answers anyone on the network. The
+manifest format carries a version number so that a signature can be added as a
+new format. See [[file:doc/icd_control_channel.org][=doc/icd_control_channel.org=]], Security posture.
+
+* The board
+
+| Item      | What                                                             |
+|-----------+------------------------------------------------------------------|
+| Part      | TEI0009-02-055-8CA, REV02                                        |
+| FPGA      | 10CL055YU484C8G -- Cyclone 10 LP, 55 kLE, UBGA-484, speed grade 8 |
+| Config    | Active Serial from an EPCQ16 (2 MiB), MSEL[3:0] = 0010           |
+| QSPI      | IS25LP128F, 16 MiB, on user I/O -- not bootable                  |
+| Ethernet  | 2x 10/100 PHY (KSZ8081) on RJ45, MII; one is used                |
+| Clock     | 25 MHz on =CLK25M=, FPGA pin AA12                                |
+| JTAG/UART | FTDI FT2232H over the single micro-USB                           |
+| SDRAM, HyperRAM | fitted, not used by this design                            |
+
+Confirm the assembly variant against the sticker: the vendor's manual tabulates
+the base assembly, and the -055-8CA is the populated one.
+
+* Repository layout
+
+There is no top-level Makefile. Each design is a directory with its own
+=Makefile= and =project.mk=, and =make= is run inside it.
+
+| Path | What |
+|------+------|
+| =updater/= | *the field-update design*: RTL, Platform Designer system, software, flash-image setup. Start at [[file:updater/README.org][=updater/README.org=]] |
+| =host/= | scripts that drive the board from a PC: control verbs, hostile traffic, TFTP root. [[file:host/README.org][=host/README.org=]] |
+| =doc/= | the interface documents and the fault campaign, listed below |
+| =test/= | host-side unit tests of the manifest parser, the boot-state record and SHA-256 |
+| =ip/liteeth/= | the generated LiteEth MAC, with the recipe that reproduces it |
+| =vendor/lwip= | lwIP 2.1.3, a git submodule, unmodified |
+| =vendor/fetch.sh= | downloads the board vendor's documents (not committed, 77 MB); =vendor/SHA256SUMS= pins them |
+| =mk/= | the Makefile framework, a git submodule (=makefile_project_template=) |
+| =bringup-rtl/= | first light: clock, pins and LEDs with no processor |
+| =bringup/= | a Nios II blinking LEDs from on-chip memory |
+| =probe-rsu/= | build probe: the remote update IP needs no licence |
+| =probe-tse/= | build probe: the vendor Ethernet MAC cannot produce a flashable image without a licence |
+| =isa/= | the project's criteria and decision record |
+
+Documents in =doc/=:
+
+| Document | Subject |
+|----------+---------|
+| [[file:doc/icd_flash_map.org][=icd_flash_map.org=]] | the two flash devices, the regions, the boot-state record, the remote update registers, how the flash image is built |
+| [[file:doc/icd_boot_arbiter.org][=icd_boot_arbiter.org=]] | which image runs and how the decision is made |
+| [[file:doc/icd_manifest.org][=icd_manifest.org=]] | the =update.sha= format and the version policy |
+| [[file:doc/icd_control_channel.org][=icd_control_channel.org=]] | the four verbs, their replies and their side effects |
+| [[file:doc/icd_heartbeat.org][=icd_heartbeat.org=]] | the two status LEDs |
+| [[file:doc/fault_campaign.org][=fault_campaign.org=]] | the eleven fault cases and what was observed |
+
+* Quick start
+
+#+begin_src sh
+git clone <this repository>
+cd tei0009-field-update-demo
+git submodule update --init          # mk and vendor/lwip
+
+cd updater
+make sta                             # build the FPGA image and check timing
+make program                         # load it over JTAG (volatile)
+#+end_src
+
+Building the two-image flash file, writing it, publishing an update and driving
+the board are in [[file:updater/README.org][=updater/README.org=]].
+
+The host tests need only a C compiler:
+
+#+begin_src sh
+make -C test/manifest && make -C test/bootstate && make -C test/sha256
+#+end_src
+
+* Dependencies
+
+Everything below has to be present for this repository to build and run on
+hardware. The awkward ones are the three under "not in any installer": their
+absence produces failures that point somewhere else.
+
+** Hardware
+
+| Item            | Value                                                           |
+|-----------------+-----------------------------------------------------------------|
+| Board           | Trenz TEI0009-02-055-8CA, REV02                                 |
+| Programmer      | on-board FT2232H, branded Arrow USB Blaster, USB ID =0403:6010= |
+| Network         | one Ethernet cable to a host on =192.168.1.0/24=; the update server must be =192.168.1.215= |
+
+** Toolchain
+
+Built and proven in a container image carrying the versions below. The image
+used here comes from a separate repository that is not public.
+
+| Item                              | Version                  | Notes                                                         |
+|-----------------------------------+--------------------------+---------------------------------------------------------------|
+| Quartus Prime Lite                | 22.1std.0 build 915      | Cyclone 10 LP device pack                                     |
+| Nios V/m processor IP             | bundled with 22.1std     | *licensed*: needs the Nios V/m licence (=IP-NIOSVM=), see below |
+| Nios V tools                      | bundled with 22.1std     | =niosv-bsp=, =niosv-app=, =niosv-download=, =elf2hex=         |
+| RISC-V bare-metal compiler        | =riscv32-unknown-elf-gcc= | by that name on the path, with =cmake=                       |
+| Nios II EDS                       | bundled with 22.1std     | only for =bringup/=                                           |
+| GHDL                              | 6.0.0                    | runs the ASMI wrapper testbench                               |
+| =mk= submodule                    | pinned                   | Quartus, Platform Designer, Nios V, flash-image and test targets |
+| =vendor/lwip= submodule           | 2.1.3                    | the =lwip_*.c= links in =updater/sw/flashprobe/= point into it |
+| Host                              | python3 (also reachable as =python=), sha256sum, a C compiler, a TFTP server | for =host/= and =test/= |
+
+The conversion setups in =updater/images/*.cof= name their files by absolute
+path under =/workspace=. =make cfgmem= therefore works only with the repository
+mounted at =/workspace=, which is how the container mounts it.
+
+Regenerating the LiteEth core has its own dependencies, listed in
+[[file:ip/liteeth/README.org][=ip/liteeth/README.org=]]. The committed core is used as is.
+
+** Not in any installer
+
+*** Nios V/m licence
+
+The processor IP is in the Quartus Lite catalogue but is not free of licence,
+and it has no evaluation mode. Without the licence the design synthesises and
+fits, the assembler reports success, and *no programming file is written*:
+
+#+begin_example
+Warning (115003): Can't generate programming files for your current project
+                  because you do not have a valid license for the following IP
+Warning (12192): "6AF7_D036" does not support the Intel FPGA IP Evaluation Mode
+#+end_example
+
+Check for the =.sof= under =build/quartus_proj/output_files/=, never the exit
+status. Catalogue presence and a matching device family say nothing about
+licensing; only a programming file does.
+
+*** Arrow USB Programmer hardware library
+
+Quartus ships no plugin for this board's blaster. Without it =jtagconfig=
+reports *"No JTAG hardware available"* on a board that is powered, connected
+and enumerating correctly, and nothing in the toolchain hints at what is
+missing -- so =quartus_pgm=, =niosv-download= and the JTAG terminal are all
+unavailable.
+
+Version 2.5.1 (linux64), from the Trenz download area under
+=Software/Drivers/Arrow_USB_Programmer=. It installs as
+=libjtag_hw_arrow.so= in the Quartus =linux64= directory, with
+=arrow_usb_blaster.conf= at =/etc= setting the TCK frequency.
+
+*** Host udev rule
+
+=/etc/udev/rules.d/53-arrow-usb-blaster.rules=. Two clauses, and the second is
+the one that matters:
+
+- read/write on the raw USB device, so tools can claim it unprivileged;
+- =ftdi_sio= released from *interface 0*, which is the JTAG engine. The Arrow
+  library uses FTDI's D2XX driver, and D2XX cannot share an interface with the
+  kernel's serial driver. Interface 1 is a real UART and stays bound.
+
+The release clause must match on the interface *string*, not on the bound
+driver: at =add= time for a USB interface nothing is bound yet, so a
+=DRIVERS=="ftdi_sio"= match never fires and the rule silently does nothing
+while appearing correct.
+
+** Container library additions
+
+A stock Quartus container lacks =libfl.so.2=, which aborts =nios2-elf-ar= and
+so the Nios II BSP build of =bringup/=, and the ncurses 5 ABI pair that
+=nios2-elf-gdb= needs.
+
+* Last recorded build
+
+Of =updater/=, on 2026-08-21, Quartus Prime Lite 22.1std.0 build 915, the build
+the fault campaign's final runs used:
+
+| Figure | Value |
+|--------+-------|
+| Logic elements | 9,545 of 55,856 (17%) |
+| Registers | 5,054 |
+| Memory bits | 1,655,888 of 2,396,160 (69%) |
+| Worst setup slack | 7.302 ns (system clock, slow 85 degC model) |
+| Worst hold slack | 0.148 ns (MII receive clock, fast 0 degC model) |
+| Factory page | 758,735 bytes compressed |
+| Application page | 758,659 bytes compressed, 77% of its slot |
+
+Timing closes at every reported corner. The design has one configuration, so
+this is its only timing result.
+
+* Two traps worth knowing
+
+*** An uninitialised on-chip memory fails silently
+
+Declaring the memory without its "initialize memory content" parameter makes
+Platform Designer emit =init_file = "UNUSED"=. The =.hex= is still generated
+and its =.qip= is still added to the project -- both are ignored, the RAM
+synthesises empty, and the processor fetches zeros. Nothing in the build
+complains, because an empty RAM is a legal thing to synthesise.
+
+Check the fitter report for the =.hex= filename against the RAM instance
+whenever a processor design builds cleanly and does nothing.
+
+*** The JTAG UART blocks with no host attached
+
+Its buffer fills and the driver waits, which stops the program. A design whose
+only sign of life is software-driven then looks dead. The updater compiles its
+console out by default for this reason (=CONSOLE_DIAGNOSTICS=0=), and one LED is
+driven from pure RTL, so a frozen software LED means the software and not the
+board.
+
+* Open points
+
+- The software writes boot address =0x000020= when it returns to the factory
+  page, while the factory page starts at =0x000000=. The return works on
+  hardware; whether the device loads the page directly or falls back to it has
+  not been measured. See [[file:doc/icd_flash_map.org][=doc/icd_flash_map.org=]].
+- The time the watchdog count stands for is not derived in this repository.
+- Whether the boot address must be aligned to a page or sector is not confirmed.
+- No authentication, by decision (see above).
+
+* The Makefile framework
+
+=mk/= is a generic, multi-toolchain framework shared with other projects. This
+project is what drove its Altera side: Quartus build, Platform Designer
+generation, Nios II and Nios V software, flash-image conversion and
+programming. The rules that keep it generic:
+
+- Nothing in =mk/= names this board, this device family or this project.
+  Device and vendor specifics are declared by each =project.mk=.
+- Source lists are discovered by the framework's scan, never written by hand.
+- The toolchain is selected by editing =TOOLCHAIN= in =project.mk= (=quartus= to
+  build, =ghdl= to simulate), not on the command line.

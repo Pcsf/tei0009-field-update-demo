@@ -1,0 +1,53 @@
+#+TITLE: probe-tse — can Triple-Speed Ethernet be used here?
+#+OPTIONS: toc:nil num:nil
+
+* Purpose
+
+A licence probe with a negative answer, kept because the answer shaped the
+design. It asks whether Intel's Triple-Speed Ethernet MAC can be built on
+Quartus Prime Lite for this device.
+
+It cannot, in any way this project can use. TSE builds on Lite only in IP
+Evaluation / OpenCore Plus mode: a time-limited bitstream that halts after a
+while and expects a JTAG tether. A board that must boot from flash and stay up
+unattended cannot use it.
+
+*That result is why this design uses the LiteEth MAC instead.*
+
+* Features
+
+- A wrapper that brings the MAC's MII and MDIO out to top-level pins so they
+  cannot be optimised away, which is the only way the instantiation is really
+  exercised.
+- No pin locations: nothing here is meant to meet a board.
+
+* How to read it
+
+Same rule as [[file:../probe-rsu/README.org][=probe-rsu=]] — check the artefact, not the log:
+
+#+begin_src sh
+make sta
+ls build/quartus_proj/output_files/*.sof
+grep -E "(12190|115017|210042)" build/quartus_proj/output_files/*.rpt
+#+end_src
+
+The result this probe demonstrates is a programming file named
+=probe_tse_time_limited.sof=, with 12190 in the synthesis report (the core uses
+IP Evaluation Mode) and two messages in the assembler report: 115017
+(time-limited core, a single time-limited programming file) and 210042 (a
+time-limited SOF cannot be converted to POF, HEX, TTF or RBF). The last one is what rules the core out: an
+image that cannot be converted cannot be written to configuration flash.
+
+* Limitations
+
+- Kept as evidence for a decision, not as a component. Nothing in the working
+  design instantiates it.
+- The tools give no warning about the licence until the very end of the flow,
+  which is the trap this probe exists to document.
+
+* Using it
+
+#+begin_src sh
+export _JAVA_OPTIONS="-Djava.awt.headless=true"
+make sta
+#+end_src
